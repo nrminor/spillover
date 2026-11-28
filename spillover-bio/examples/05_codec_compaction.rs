@@ -1,3 +1,5 @@
+//! Configure codec compaction for sequencing records.
+
 use spillover_bio::{Builder, DryIceCodec, SeqRecord};
 
 fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {

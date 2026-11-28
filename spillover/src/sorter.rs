@@ -14,7 +14,7 @@
 //! [`AdjacentDeduplicator`]: crate::dedup::AdjacentDeduplicator
 //! [`ChunkSorter`]: crate::chunk::ChunkSorter
 
-use std::{alloc::Layout, fs::File, io::BufReader};
+use std::{alloc::Layout, collections::TryReserveError, fs::File, io::BufReader};
 
 #[cfg(test)]
 use std::io::{BufWriter, Read, Write};
@@ -44,18 +44,7 @@ use crate::{
     merge::{KeyedRunMerge, MergeConfig, MergeError, RunMerge, RunMerger, RunWriter, SortedRun},
 };
 
-/// How the sorter decides when to flush the in-memory buffer to
-/// disk.
-enum FlushStrategy {
-    /// Flush when the estimated byte usage exceeds a budget.
-    Bytes { budget: usize },
-
-    /// Account for fixed-size owned storage and the configured spill transport.
-    FixedSize { budget: usize },
-
-    /// Flush when the item count exceeds a limit.
-    Items { max_items: usize },
-}
+use binding::FlushStrategy;
 
 /// Configuration for the [`Sorter`].
 #[derive(Debug, Clone, Default)]
@@ -93,7 +82,7 @@ impl ItemLimit {
 
     /// Return the configured item limit.
     #[must_use]
-    pub fn max_items(&self) -> usize {
+    pub const fn max_items(&self) -> usize {
         self.max_items
     }
 }
@@ -133,7 +122,7 @@ impl ByteLimit {
 impl<M> ByteLimit<M> {
     /// Return the configured byte budget.
     #[must_use]
-    pub fn max_bytes(&self) -> usize {
+    pub const fn max_bytes(&self) -> usize {
         self.bytes
     }
 }
@@ -178,7 +167,7 @@ impl Builder<NeedsSortKey, NeedsCodec, NeedsFlushStrategy> {
     /// Start building a new [`Sorter`].
     #[must_use]
     pub fn new() -> Self {
-        Builder {
+        Self {
             sort_key: NeedsSortKey,
             codec: NeedsCodec,
             flush: NeedsFlushStrategy,
@@ -201,7 +190,7 @@ impl Builder<NeedsOrder, NeedsCodec, NeedsLimit, ()> {
     #[doc(hidden)]
     #[must_use]
     pub fn for_order() -> Self {
-        Builder {
+        Self {
             sort_key: NeedsOrder,
             codec: NeedsCodec,
             flush: NeedsLimit,
@@ -597,9 +586,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Items {
-                max_items: self.flush.max_items,
-            },
+            flush: self.flush.max_items,
             _marker: std::marker::PhantomData,
         }
     }
@@ -613,10 +600,10 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
     where
         B: Buffer,
         for<'items> &'items mut B: ChunkBuffer,
-        Cod: Codec + EncodeRun<OrdinaryRecord<Cod>>,
-        O: Compare<OrdinaryRecord<Cod>>,
-        for<'items> Cod: EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
-        for<'items> O: Compare<<&'items mut B as ChunkBuffer>::Item>,
+        Cod: Codec
+            + EncodeRun<OrdinaryRecord<Cod>>
+            + for<'items> EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
+        O: Compare<OrdinaryRecord<Cod>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
         for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>,
     {
         ChunkBuffer::clear(&mut *storage);
@@ -632,9 +619,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
         Sorter {
             session: Session::new(holder, accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Items {
-                max_items: self.flush.max_items,
-            },
+            flush: self.flush.max_items,
             _marker: std::marker::PhantomData,
         }
     }
@@ -661,9 +646,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -677,10 +660,10 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
     where
         B: Buffer + EstimateBufferMemory,
         for<'items> &'items mut B: ChunkBuffer,
-        Cod: Codec + EncodeRun<OrdinaryRecord<Cod>>,
-        O: Compare<OrdinaryRecord<Cod>>,
-        for<'items> Cod: EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
-        for<'items> O: Compare<<&'items mut B as ChunkBuffer>::Item>,
+        Cod: Codec
+            + EncodeRun<OrdinaryRecord<Cod>>
+            + for<'items> EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
+        O: Compare<OrdinaryRecord<Cod>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
         for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>
             + EstimateSortMemory<<&'items mut B as ChunkBuffer>::Item>,
     {
@@ -697,9 +680,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
         Sorter {
             session: Session::new(holder, accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -731,9 +712,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit<FromInputs>, (
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -744,13 +723,14 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
     #[must_use]
     pub fn build<T>(self) -> Sorter<T, O, Cod, (), D, CS, Keyed, ItemLimit>
     where
-        O: DeriveKey<T, StoredKey = Cod::Key> + Compare<T>,
+        O: DeriveKey<T, StoredKey = Cod::Key>
+            + Compare<T>
+            + Compare<<<Cod as KeyedCodec>::KeyedCursor<BufReader<File>> as CodecCursor>::Record>,
         Cod: KeyedCodec
             + EncodeKeyedRun<T>
             + EncodeKeyedRun<
                 <<Cod as KeyedCodec>::KeyedCursor<BufReader<File>> as CodecCursor>::Record,
             >,
-        O: Compare<<<Cod as KeyedCodec>::KeyedCursor<BufReader<File>> as CodecCursor>::Record>,
         for<'a> CS: ChunkSorter<crate::key::Keyed<usize, Cod::Key>, KeyedEntryCompare<'a, T, O>>,
     {
         let accumulator = OrderedAccumulator {
@@ -765,9 +745,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Items {
-                max_items: self.flush.max_items,
-            },
+            flush: self.flush.max_items,
             _marker: std::marker::PhantomData,
         }
     }
@@ -781,11 +759,12 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
     where
         B: Buffer,
         for<'items> &'items mut B: ChunkBuffer,
-        Cod: KeyedCodec + EncodeKeyedRun<KeyedRecord<Cod>>,
-        O: Compare<KeyedRecord<Cod>>,
-        for<'items> Cod: EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
-        for<'items> O: DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = Cod::Key>
-            + Compare<<&'items mut B as ChunkBuffer>::Item>,
+        Cod: KeyedCodec
+            + EncodeKeyedRun<KeyedRecord<Cod>>
+            + for<'items> EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
+        O: Compare<KeyedRecord<Cod>>
+            + for<'items> DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = Cod::Key>
+            + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
         for<'items, 'order> CS: ChunkSorter<
                 crate::key::Keyed<usize, Cod::Key>,
                 KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
@@ -805,9 +784,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
         Sorter {
             session: Session::new(holder, accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Items {
-                max_items: self.flush.max_items,
-            },
+            flush: self.flush.max_items,
             _marker: std::marker::PhantomData,
         }
     }
@@ -823,13 +800,14 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
     where
         B: Buffer + EstimateBufferMemory,
         for<'items> &'items mut B: ChunkBuffer,
-        Cod: KeyedCodec + EncodeKeyedRun<KeyedRecord<Cod>>,
-        O: Compare<KeyedRecord<Cod>>,
-        for<'items> Cod: EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
-        for<'items> O: DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = Cod::Key>
-            + Compare<<&'items mut B as ChunkBuffer>::Item>,
-        CS: EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>>,
-        for<'items, 'order> CS: ChunkSorter<
+        Cod: KeyedCodec
+            + EncodeKeyedRun<KeyedRecord<Cod>>
+            + for<'items> EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
+        O: Compare<KeyedRecord<Cod>>
+            + for<'items> DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = Cod::Key>
+            + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
+        CS: EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>>
+            + for<'items, 'order> ChunkSorter<
                 crate::key::Keyed<usize, Cod::Key>,
                 KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
             >,
@@ -848,9 +826,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
         Sorter {
             session: Session::new(holder, accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -865,8 +841,8 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
             + EstimateKeyMemory<T>
             + Compare<T>
             + Compare<KeyedRecord<Cod>>,
-        CS: EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>>,
-        for<'a> CS: ChunkSorter<crate::key::Keyed<usize, Cod::Key>, KeyedEntryCompare<'a, T, O>>,
+        CS: EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>>
+            + for<'a> ChunkSorter<crate::key::Keyed<usize, Cod::Key>, KeyedEntryCompare<'a, T, O>>,
     {
         let accumulator = OrderedAccumulator {
             order: self.sort_key.0,
@@ -880,9 +856,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -900,8 +874,8 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit<FromInput
             + Compare<T>
             + Compare<KeyedRecord<Cod>>,
         CS: SummarizeSortInput<T>
-            + EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>, CS::Summary>,
-        for<'a> CS: ChunkSorter<crate::key::Keyed<usize, Cod::Key>, KeyedEntryCompare<'a, T, O>>,
+            + EstimateSortMemory<crate::key::Keyed<usize, Cod::Key>, CS::Summary>
+            + for<'a> ChunkSorter<crate::key::Keyed<usize, Cod::Key>, KeyedEntryCompare<'a, T, O>>,
         for<'a> &'a CS::Summary: std::ops::Add<&'a CS::Summary, Output = CS::Summary>,
     {
         let accumulator = OrderedAccumulator {
@@ -916,9 +890,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit<FromInput
         Sorter {
             session: Session::new(OwnedBuffer::new(None), accumulator),
             dedup: self.dedup,
-            flush: FlushStrategy::Bytes {
-                budget: self.flush.bytes,
-            },
+            flush: self.flush.bytes,
             _marker: std::marker::PhantomData,
         }
     }
@@ -955,7 +927,7 @@ where
 {
     session: <L as binding::Binding<T, SK, Cod, Cmp, CS, M>>::Session,
     dedup: Option<D>,
-    flush: FlushStrategy,
+    flush: <L as binding::Binding<T, SK, Cod, Cmp, CS, M>>::Policy,
     _marker: std::marker::PhantomData<M>,
 }
 
@@ -982,6 +954,25 @@ pub struct ArenaBuffer<'arena, B> {
 
 mod binding {
     use super::{KeyedCodec, MaybeItemSize, MergeConfig, SortedRun};
+
+    /// Flush policy used by the key-extractor builder.
+    pub enum FlushStrategy {
+        /// Flush according to estimated bytes.
+        Bytes {
+            /// Maximum estimated bytes.
+            budget: usize,
+        },
+        /// Flush according to fixed-size storage.
+        FixedSize {
+            /// Maximum modeled bytes.
+            budget: usize,
+        },
+        /// Flush according to item count.
+        Items {
+            /// Maximum buffered items.
+            max_items: usize,
+        },
+    }
 
     pub struct OwnedBuffer<T> {
         pub(super) items: Vec<T>,
@@ -1040,49 +1031,61 @@ mod binding {
 
     pub trait Binding<T, SK, Cod, Cmp, CS, M> {
         type Session;
+        /// Policy representation associated with the builder path.
+        type Policy;
     }
 
     impl<T, SK, Cod, Cmp, CS, M> Binding<T, SK, Cod, Cmp, CS, M> for () {
         type Session = super::SorterSession<T, SK, Cod, Cmp, CS, M>;
+        type Policy = FlushStrategy;
     }
 
     impl<T, O, Cod: crate::codec::KeyedCodec, CS> Binding<T, O, Cod, (), CS, super::Keyed>
         for super::ItemLimit
     {
         type Session = Session<OwnedBuffer<T>, OrderedAccumulator<O, Cod, CS>>;
+        type Policy = usize;
     }
     impl<T, O, Cod, CS> Binding<T, O, Cod, (), CS, super::Unkeyed> for super::ItemLimit {
         type Session = Session<OwnedBuffer<T>, UnkeyedAccumulator<O, Cod, CS>>;
+        type Policy = usize;
     }
     impl<T, O, Cod, CS> Binding<T, O, Cod, (), CS, super::Unkeyed> for super::ByteLimit {
         type Session = Session<OwnedBuffer<T>, UnkeyedAccumulator<O, Cod, CS>>;
+        type Policy = usize;
     }
     impl<T, O, Cod, CS: super::SortMemorySummary> Binding<T, O, Cod, (), CS, super::Unkeyed>
         for super::ByteLimit<super::FromInputs>
     {
         type Session = Session<OwnedBuffer<T>, UnkeyedAccumulator<O, Cod, CS, Option<CS::Summary>>>;
+        type Policy = usize;
     }
     impl<B, O, C, CS> Binding<(), O, C, (), CS, super::Unkeyed> for super::ArenaBuffer<'_, B> {
         type Session = Session<Self, UnkeyedAccumulator<O, C, CS>>;
+        type Policy = usize;
     }
     impl<'a, B, O, C, CS> Binding<(), O, C, (), CS, super::Unkeyed> for super::MeasuredArena<'a, B> {
         type Session = Session<super::ArenaBuffer<'a, B>, UnkeyedAccumulator<O, C, CS>>;
+        type Policy = usize;
     }
     impl<B, O, C: crate::codec::KeyedCodec, CS> Binding<(), O, C, (), CS, super::Keyed>
         for super::ArenaBuffer<'_, B>
     {
         type Session = Session<Self, OrderedAccumulator<O, C, CS>>;
+        type Policy = usize;
     }
     impl<'a, B, O, C: crate::codec::KeyedCodec, CS> Binding<(), O, C, (), CS, super::Keyed>
         for super::MeasuredArena<'a, B>
     {
         type Session =
             Session<super::ArenaBuffer<'a, B>, OrderedAccumulator<O, C, CS, ByteAccounting>>;
+        type Policy = usize;
     }
     impl<T, O, Cod: crate::codec::KeyedCodec, CS> Binding<T, O, Cod, (), CS, super::Keyed>
         for super::ByteLimit
     {
         type Session = Session<OwnedBuffer<T>, OrderedAccumulator<O, Cod, CS, ByteAccounting>>;
+        type Policy = usize;
     }
     impl<T, O, Cod: crate::codec::KeyedCodec, CS: super::SortMemorySummary>
         Binding<T, O, Cod, (), CS, super::Keyed> for super::ByteLimit<super::FromInputs>
@@ -1091,6 +1094,7 @@ mod binding {
             OwnedBuffer<T>,
             OrderedAccumulator<O, Cod, CS, Option<ChunkMemorySummary<CS::Summary>>>,
         >;
+        type Policy = usize;
     }
 }
 
@@ -1122,7 +1126,7 @@ where
                 .prepared_heap
                 .and_then(|n| n.checked_add(incoming.prepared_heap?)),
             missing_scratch: self.missing_scratch.max(incoming.missing_scratch),
-            algorithm: &self.algorithm + &incoming.algorithm,
+            algorithm: std::ops::Add::add(&self.algorithm, &incoming.algorithm),
         }
     }
 }
@@ -1185,15 +1189,36 @@ where
     }
 }
 
-struct MeasuredInput<T, S> {
+struct MeasuredInput<T> {
     input: T,
     heap: usize,
-    summary: S,
 }
 
 enum Evidence<'a, S> {
     Current(&'a S),
-    Projected(S),
+    Projected(&'a S),
+}
+
+impl<'a, S> Evidence<'a, S> {
+    const fn summary(&self) -> &'a S {
+        match self {
+            Self::Current(summary) | Self::Projected(summary) => summary,
+        }
+    }
+
+    const fn report(&self, storage: &BufferMemory, summary_heap: usize) -> BufferMemory {
+        let insertion_summaries = match self {
+            Self::Current(_) => summary_heap,
+            Self::Projected(_) => summary_heap.saturating_mul(2),
+        };
+        BufferMemory::new(
+            storage.item_count,
+            storage
+                .insertion_peak_bytes
+                .saturating_add(insertion_summaries),
+            storage.spill_peak_bytes.saturating_add(summary_heap),
+        )
+    }
 }
 
 struct MemoryQuery<'a, T, A: MeasureMemory<T>> {
@@ -1205,20 +1230,9 @@ struct MemoryQuery<'a, T, A: MeasureMemory<T>> {
 
 impl<T, A: ContextualMemory<T>> MemoryQuery<'_, T, A> {
     fn peak_bytes(&self) -> usize {
-        let (summary, insertion_summaries) = match &self.evidence {
-            Evidence::Current(summary) => (*summary, self.summary_heap),
-            Evidence::Projected(summary) => (summary, self.summary_heap.saturating_mul(2)),
-        };
-        let report = BufferMemory::new(
-            self.storage.item_count,
-            self.storage
-                .insertion_peak_bytes
-                .saturating_add(insertion_summaries),
-            self.storage
-                .spill_peak_bytes
-                .saturating_add(self.summary_heap),
-        );
-        self.accumulator.evaluate_peak(&report, summary)
+        let report = self.evidence.report(&self.storage, self.summary_heap);
+        self.accumulator
+            .evaluate_peak(&report, self.evidence.summary())
     }
 }
 
@@ -1234,20 +1248,18 @@ impl<T> EstimateBufferMemory for OwnedHeapReport<'_, T> {
     }
 }
 
-impl<T, S> ProjectBufferMemory<MeasuredInput<T, S>> for OwnedHeapReport<'_, T> {
-    fn memory_after(&self, input: &MeasuredInput<T, S>) -> BufferMemory {
-        self.buffer.storage_memory(1, input.heap)
-    }
-}
-
 trait ContextualMemory<T>: MeasureMemory<T> {
     fn current_summary(&self) -> Option<&Self::Summary>;
     fn empty_summary(&self) -> Self::Summary;
     fn allowance_for(&self, current: &Self::Summary, input: &T) -> (usize, usize);
-    fn allowance(&self, current: &Self::Summary) -> (usize, usize);
     fn retained_workspace(&self, count: usize) -> usize;
     fn evaluate_peak(&self, memory: &BufferMemory, summary: &Self::Summary) -> usize;
-    fn install_summary(&mut self, summary: Self::Summary);
+    fn install_and_peak(
+        &mut self,
+        summary: Self::Summary,
+        fresh: Option<Self::Summary>,
+        storage: BufferMemory,
+    ) -> usize;
 }
 
 impl<T, O, C, CS> ContextualMemory<T> for UnkeyedAccumulator<O, C, CS, Option<CS::Summary>>
@@ -1266,10 +1278,6 @@ where
         self.chunk_sort.summary_allowance_for(current, input)
     }
 
-    fn allowance(&self, current: &Self::Summary) -> (usize, usize) {
-        self.chunk_sort.summary_allowance(Some(current))
-    }
-
     fn retained_workspace(&self, count: usize) -> usize {
         self.accounting.as_ref().map_or(0, |summary| {
             self.chunk_sort.sort_memory(count, summary).retained_bytes()
@@ -1281,8 +1289,19 @@ where
         unkeyed_peak(memory, &sort, self.merge_config.write_buffer_bytes)
     }
 
-    fn install_summary(&mut self, summary: Self::Summary) {
-        self.accounting = Some(summary);
+    fn install_and_peak(
+        &mut self,
+        summary: Self::Summary,
+        fresh: Option<Self::Summary>,
+        storage: BufferMemory,
+    ) -> usize {
+        let current = self.accounting.insert(summary);
+        drop(fresh);
+        let allowance = self.chunk_sort.summary_allowance(Some(current));
+        let evidence = Evidence::Current(current);
+        let report = evidence.report(&storage, allowance.0);
+        let sort = self.chunk_sort.sort_memory(report.item_count, current);
+        unkeyed_peak(&report, &sort, self.merge_config.write_buffer_bytes)
     }
 }
 
@@ -1309,10 +1328,6 @@ where
     fn allowance_for(&self, current: &Self::Summary, input: &T) -> (usize, usize) {
         self.chunk_sort
             .summary_allowance_for(&current.algorithm, input)
-    }
-
-    fn allowance(&self, current: &Self::Summary) -> (usize, usize) {
-        self.chunk_sort.summary_allowance(Some(&current.algorithm))
     }
 
     fn retained_workspace(&self, count: usize) -> usize {
@@ -1353,8 +1368,35 @@ where
             .unwrap_or(usize::MAX)
     }
 
-    fn install_summary(&mut self, summary: Self::Summary) {
-        self.accounting = Some(summary);
+    fn install_and_peak(
+        &mut self,
+        summary: Self::Summary,
+        fresh: Option<Self::Summary>,
+        storage: BufferMemory,
+    ) -> usize {
+        let current = self.accounting.insert(summary);
+        drop(fresh);
+        let allowance = self.chunk_sort.summary_allowance(Some(&current.algorithm));
+        let evidence = Evidence::Current(&*current);
+        let report = evidence.report(&storage, allowance.0);
+        let prepared = current.prepared_heap;
+        let missing = current
+            .key
+            .as_ref()
+            .and_then(|key| key.retained_heap_bytes().checked_sub(prepared?));
+        if self.pending.len() > report.item_count {
+            return usize::MAX;
+        }
+        let keys = KeyPhaseMemory {
+            retained: prepared,
+            missing,
+            scratch: current.missing_scratch,
+        };
+        let sort = self
+            .chunk_sort
+            .sort_memory(report.item_count, &current.algorithm);
+        self.keyed_peak_with_sort(&report, &keys, || sort)
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -1382,50 +1424,11 @@ impl<T, A> Session<OwnedBuffer<T>, A> {
             .saturating_add(summary_envelope(allowance))
     }
 
-    fn memory_for<'a>(
-        &'a self,
-        measured: &MeasuredInput<T, A::Summary>,
-        empty: Option<&A::Summary>,
-        allowance: (usize, usize),
-    ) -> MemoryQuery<'a, T, A>
-    where
-        A: ContextualMemory<T>,
-        for<'b> &'b A::Summary: std::ops::Add<&'b A::Summary, Output = A::Summary>,
-    {
-        let current = self
-            .accumulator
-            .current_summary()
-            .or(empty)
-            .expect("configured summary");
-        let joined = current + &measured.summary;
-        let storage = self.heap_report().memory_after(measured);
-        MemoryQuery {
-            accumulator: &self.accumulator,
-            evidence: Evidence::Projected(joined),
-            storage,
-            summary_heap: allowance.0,
-        }
-    }
-
-    fn memory(&self) -> MemoryQuery<'_, T, A>
-    where
-        A: ContextualMemory<T>,
-    {
-        let current = self
-            .accumulator
-            .current_summary()
-            .expect("inserted summary");
-        let allowance = self.accumulator.allowance(current);
-        let storage = self.heap_report().memory();
-        MemoryQuery {
-            accumulator: &self.accumulator,
-            evidence: Evidence::Current(current),
-            storage,
-            summary_heap: allowance.0,
-        }
-    }
-
-    fn push_contextual(&mut self, item: T, budget: usize) -> Result<(), A::Error>
+    fn push_contextual(
+        &mut self,
+        item: T,
+        budget: usize,
+    ) -> Result<(), PushError<BufferError, A::Error>>
     where
         T: GetSize,
         A: ContextualMemory<T> + AccumulateItems<T>,
@@ -1433,78 +1436,62 @@ impl<T, A> Session<OwnedBuffer<T>, A> {
     {
         let heap = item.get_heap_size();
         let mut empty = None;
-        if self.accumulator.current_summary().is_none() {
+        let current = if let Some(current) = self.accumulator.current_summary() {
+            current
+        } else {
             debug_assert!(self.buffer.is_empty());
-            empty = Some(self.accumulator.empty_summary());
-        }
-        let current = self
-            .accumulator
-            .current_summary()
-            .or(empty.as_ref())
-            .expect("configured summary");
+            let fresh = self.accumulator.empty_summary();
+            empty.insert(fresh)
+        };
         let mut allowance = self.accumulator.allowance_for(current, &item);
-        if !self.buffer.is_empty() && self.guard(heap, allowance) >= budget {
-            self.commit()?;
+        let preflush = !self.buffer.is_empty() && self.guard(heap, allowance) >= budget;
+        let (summary, joined) = if preflush {
+            self.commit().map_err(PushError::Run)?;
             let fresh = self.accumulator.empty_summary();
             allowance = self.accumulator.allowance_for(&fresh, &item);
-            empty = Some(fresh);
-        }
-        let summary = self.accumulator.memory_summary(&item);
-        let measured = MeasuredInput {
-            input: item,
-            heap,
-            summary,
-        };
-        let query = self.memory_for(&measured, empty.as_ref(), allowance);
-        let peak = query.peak_bytes();
-        let joined = if !self.buffer.is_empty() && peak >= budget {
-            drop(query);
-            self.commit()?;
-            let fresh = self.accumulator.empty_summary();
-            let joined = &fresh + &measured.summary;
-            empty = Some(fresh);
-            joined
+            let current = empty.insert(fresh);
+            let summary = self.accumulator.memory_summary(&item);
+            let joined = std::ops::Add::add(&*current, &summary);
+            (summary, joined)
         } else {
-            let Evidence::Projected(joined) = query.evidence else {
-                unreachable!()
-            };
-            joined
+            let summary = self.accumulator.memory_summary(&item);
+            let joined = std::ops::Add::add(current, &summary);
+            (summary, joined)
         };
-        let staged = {
-            let MeasuredInput {
-                input,
-                heap,
-                summary,
-            } = measured;
-            drop(summary);
-            MeasuredInput {
-                input,
-                heap,
-                summary: joined,
-            }
-        };
-        self.insert_measured(staged);
-        drop(empty);
-        let query = self.memory();
-        if query.peak_bytes() >= budget {
-            self.commit()?;
+        let measured = MeasuredInput { input: item, heap };
+        let accumulator = &mut self.accumulator;
+        let joined = self.buffer.insert(
+            measured,
+            |storage, projection| -> Result<_, PushError<BufferError, A::Error>> {
+                let peak = {
+                    let query = MemoryQuery {
+                        accumulator: &*accumulator,
+                        evidence: Evidence::Projected(&joined),
+                        storage: projection,
+                        summary_heap: allowance.0,
+                    };
+                    query.peak_bytes()
+                };
+                let joined = if !storage.is_empty() && peak >= budget {
+                    drop(joined);
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                    let fresh = accumulator.empty_summary();
+                    let joined = std::ops::Add::add(&fresh, &summary);
+                    empty = Some(fresh);
+                    joined
+                } else {
+                    joined
+                };
+                drop(summary);
+                Ok(joined)
+            },
+        )?;
+        let storage = self.heap_report().memory();
+        let peak = self.accumulator.install_and_peak(joined, empty, storage);
+        if peak >= budget {
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
-    }
-
-    fn insert_measured(&mut self, measured: MeasuredInput<T, A::Summary>)
-    where
-        A: ContextualMemory<T>,
-    {
-        let MeasuredInput {
-            input,
-            heap,
-            summary,
-        } = measured;
-        self.buffer.reserve_for_push();
-        self.buffer.extend([input]);
-        self.buffer.active_bytes = self.buffer.active_bytes.saturating_add(heap);
-        self.accumulator.install_summary(summary);
     }
 }
 
@@ -1519,12 +1506,11 @@ where
     /// Add an owned input.
     ///
     /// # Errors
-    /// Returns an error if completing a run fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!()
-        };
-        self.session.push_contextual(item, budget)
+    /// Returns a storage or run error. A failed preflush or reservation does
+    /// not insert the input; a failed postflush retains it. Completed runs
+    /// and successful reservations are not rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_contextual(item, self.flush)
     }
 
     /// Finish the sorted output.
@@ -1550,7 +1536,11 @@ pub struct BufferMemory {
 impl BufferMemory {
     #[doc(hidden)]
     #[must_use]
-    pub fn new(item_count: usize, insertion_peak_bytes: usize, spill_peak_bytes: usize) -> Self {
+    pub const fn new(
+        item_count: usize,
+        insertion_peak_bytes: usize,
+        spill_peak_bytes: usize,
+    ) -> Self {
         Self {
             item_count,
             insertion_peak_bytes,
@@ -1559,7 +1549,7 @@ impl BufferMemory {
     }
     #[doc(hidden)]
     #[must_use]
-    pub fn item_count(&self) -> usize {
+    pub const fn item_count(&self) -> usize {
         self.item_count
     }
 }
@@ -1567,11 +1557,121 @@ impl BufferMemory {
 pub trait EstimateBufferMemory {
     fn memory(&self) -> BufferMemory;
 }
-#[doc(hidden)]
-pub trait ProjectBufferMemory<Input: ?Sized>: EstimateBufferMemory {
-    fn memory_after(&self, input: &Input) -> BufferMemory;
+
+/// Failure to prepare storage for an input.
+#[derive(Debug)]
+pub enum BufferError {
+    /// The requested item count or allocation layout cannot be represented.
+    CapacityOverflow,
+    /// The allocator could not reserve the requested capacity.
+    Reserve(TryReserveError),
 }
 
+impl std::fmt::Display for BufferError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CapacityOverflow => formatter.write_str("buffer capacity overflow"),
+            Self::Reserve(error) => write!(formatter, "buffer reservation failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for BufferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CapacityOverflow => None,
+            Self::Reserve(error) => Some(error),
+        }
+    }
+}
+
+/// An input could not be admitted or a run could not be completed.
+/// Retrying after a run completion error is not guaranteed to succeed.
+#[derive(Debug)]
+pub enum PushError<S, R> {
+    /// Storage preparation failed before logical insertion.
+    Storage(S),
+    /// Completing a run failed, either before or after insertion.
+    Run(R),
+}
+
+impl<S, R> From<S> for PushError<S, R> {
+    fn from(error: S) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl<S: std::fmt::Display, R: std::fmt::Display> std::fmt::Display for PushError<S, R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(error) => write!(formatter, "input admission failed: {error}"),
+            Self::Run(error) => write!(formatter, "run completion failed: {error}"),
+        }
+    }
+}
+
+impl<S: std::error::Error + 'static, R: std::error::Error + 'static> std::error::Error
+    for PushError<S, R>
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            Self::Run(error) => Some(error),
+        }
+    }
+}
+
+/// Admit an input after allowing the caller to inspect a projected window.
+///
+/// Implementations capture input fields needed for admission once, then invoke
+/// `before` exactly once before reserving or inserting. A measured projection
+/// uses [`BufferMemory`], saturating impossible forecasts to maximum values;
+/// unmeasured implementations may use `()`. The callback may clear the buffer
+/// to complete a run, so checked preparation must use the resulting storage.
+///
+/// On callback or preparation failure no logical input is inserted, although
+/// successful earlier reservations may leave increased capacity. The callback's
+/// output is returned only after admission succeeds.
+///
+/// An unmeasured adapter cannot satisfy a measured admission requirement:
+///
+/// ```compile_fail
+/// use spillover::sorter::{BufferMemory, StageInput};
+/// fn measured<B: StageInput<u8, Projection = BufferMemory>>(_: &B) {}
+/// let values: Vec<u8> = Vec::new();
+/// measured(&values);
+/// ```
+pub trait StageInput<I> {
+    /// Failure from checked preparation or reservation.
+    type Error;
+    /// Projected storage cost, or `()` for an unmeasured input.
+    type Projection;
+
+    /// Invoke `before` with the projection and then admit the captured input.
+    ///
+    /// # Errors
+    /// Returns a callback error or a converted storage preparation error.
+    fn insert<E, F, Output>(&mut self, input: I, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, Self::Projection) -> Result<Output, E>;
+}
+
+impl<T> StageInput<T> for Vec<T> {
+    type Error = BufferError;
+    type Projection = ();
+
+    fn insert<E, F, Output>(&mut self, input: T, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, ()) -> Result<Output, E>,
+    {
+        let output = before(self, ())?;
+        self.try_reserve(1).map_err(BufferError::Reserve)?;
+        self.push(input);
+        Ok(output)
+    }
+}
 /// Shared observation of a buffer's logical contents.
 ///
 /// The count includes items with no payload bytes and must agree with the number
@@ -1594,7 +1694,7 @@ pub trait Buffer {
 
 impl<T> Buffer for Vec<T> {
     fn len(&self) -> usize {
-        Vec::len(self)
+        Self::len(self)
     }
 }
 
@@ -1623,6 +1723,31 @@ fn growth_target<T>(items: &Vec<T>, required: usize) -> Option<usize> {
     } else {
         Some(required)
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_OWNED_ADMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_KEY_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn reserve_pending<T>(pending: &mut Vec<T>, required: usize) -> Result<(), BufferError> {
+    #[cfg(test)]
+    let required = if FAIL_KEY_RESERVATION.with(|failure| failure.replace(false)) {
+        usize::MAX
+    } else {
+        required
+    };
+    let requested = growth_target(pending, required).ok_or(BufferError::CapacityOverflow)?;
+    if requested > pending.capacity() {
+        let additional = requested
+            .checked_sub(pending.len())
+            .ok_or(BufferError::CapacityOverflow)?;
+        pending
+            .try_reserve_exact(additional)
+            .map_err(BufferError::Reserve)?;
+    }
+    Ok(())
 }
 
 impl<T> OwnedBuffer<T> {
@@ -1670,13 +1795,41 @@ impl<T> OwnedBuffer<T> {
         )
     }
 
-    fn reserve_for_push(&mut self) {
-        let required = self.items.len().checked_add(1).expect("capacity overflow");
-        let requested_capacity = self.growth_target(required).expect("capacity overflow");
-        if requested_capacity > self.items.capacity() {
-            let additional = requested_capacity - self.items.len();
-            self.items.reserve_exact(additional);
+    fn insert_with_heap<E, F, Output>(
+        &mut self,
+        input: T,
+        heap: usize,
+        before: F,
+    ) -> Result<Output, E>
+    where
+        E: From<BufferError>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+    {
+        let projection = self.storage_memory(1, heap);
+        let output = before(self, projection)?;
+        #[cfg(test)]
+        if FAIL_OWNED_ADMISSION.with(|fail| fail.replace(false)) {
+            return Err(BufferError::CapacityOverflow.into());
         }
+        let required = self
+            .items
+            .len()
+            .checked_add(1)
+            .ok_or(BufferError::CapacityOverflow)?;
+        let target = self
+            .growth_target(required)
+            .ok_or(BufferError::CapacityOverflow)?;
+        if target > self.items.capacity() {
+            let additional = target
+                .checked_sub(self.items.len())
+                .ok_or(BufferError::CapacityOverflow)?;
+            self.items
+                .try_reserve_exact(additional)
+                .map_err(BufferError::Reserve)?;
+        }
+        self.items.push(input);
+        self.active_bytes = self.active_bytes.saturating_add(heap);
+        Ok(output)
     }
 }
 
@@ -1686,17 +1839,30 @@ impl<T> Buffer for OwnedBuffer<T> {
     }
 }
 
-impl<T> Extend<T> for OwnedBuffer<T> {
-    fn extend<I>(&mut self, iter: I)
+impl<T> StageInput<T> for OwnedBuffer<T> {
+    type Error = BufferError;
+    type Projection = BufferMemory;
+
+    fn insert<E, F, Output>(&mut self, input: T, before: F) -> Result<Output, E>
     where
-        I: IntoIterator<Item = T>,
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
     {
-        for item in iter {
-            if let Some(item_size) = &self.item_size {
-                self.active_bytes += item_size(&item);
-            }
-            self.items.push(item);
-        }
+        let heap = self.item_size.as_ref().map_or(0, |size| size(&input));
+        self.insert_with_heap(input, heap, before)
+    }
+}
+
+impl<T> StageInput<MeasuredInput<T>> for OwnedBuffer<T> {
+    type Error = BufferError;
+    type Projection = BufferMemory;
+
+    fn insert<E, F, Output>(&mut self, input: MeasuredInput<T>, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+    {
+        self.insert_with_heap(input.input, input.heap, before)
     }
 }
 
@@ -1728,12 +1894,6 @@ impl<B> StorageOwner for ArenaBuffer<'_, B> {
 
     fn storage_mut(&mut self) -> &mut Self::Storage {
         self.storage
-    }
-}
-
-impl<B: Extend<I>, I> Extend<I> for ArenaBuffer<'_, B> {
-    fn extend<Input: IntoIterator<Item = I>>(&mut self, inputs: Input) {
-        self.storage.extend(inputs);
     }
 }
 
@@ -1775,38 +1935,25 @@ impl FlushStrategy {
         memory.insertion_peak_bytes.max(spill_peak_bytes)
     }
 
-    fn should_flush_before_push<T>(
-        &self,
-        buffer: &OwnedBuffer<T>,
-        write_buffer_bytes: usize,
-    ) -> bool {
-        let Self::FixedSize { budget } = self else {
-            return false;
-        };
-        let memory = buffer.storage_memory(1, 0);
-        let projected_peak = Self::fixed_size_peak(&memory, write_buffer_bytes);
-        projected_peak >= *budget
-    }
-
     fn should_flush_after_push<T>(
         &self,
         buffer: &OwnedBuffer<T>,
         write_buffer_bytes: usize,
     ) -> bool {
         match self {
-            FlushStrategy::Bytes { budget } => buffer.active_bytes >= *budget,
-            FlushStrategy::FixedSize { budget } => {
+            Self::Bytes { budget } => buffer.active_bytes >= *budget,
+            Self::FixedSize { budget } => {
                 let memory = buffer.storage_memory(0, 0);
                 let current_peak = Self::fixed_size_peak(&memory, write_buffer_bytes);
                 current_peak >= *budget
             }
-            FlushStrategy::Items { max_items } => buffer.len() >= *max_items,
+            Self::Items { max_items } => buffer.len() >= *max_items,
         }
     }
 }
 
 impl<B, A> Session<B, A> {
-    fn new(buffer: B, accumulator: A) -> Self {
+    const fn new(buffer: B, accumulator: A) -> Self {
         Self {
             buffer,
             accumulator,
@@ -1822,16 +1969,20 @@ impl<B, A> Session<B, A> {
 }
 
 impl<T, A> Session<OwnedBuffer<T>, A> {
-    fn push_item(&mut self, item: T, policy: &FlushStrategy) -> Result<(), A::Error>
+    fn push_item(
+        &mut self,
+        item: T,
+        max_items: usize,
+    ) -> Result<(), PushError<BufferError, A::Error>>
     where
         A: AccumulateItems<T>,
     {
-        self.buffer.extend([item]);
-        let FlushStrategy::Items { max_items } = policy else {
-            unreachable!("item-limited session requires an item limit");
-        };
-        if self.buffer.len() >= *max_items {
-            self.commit()?;
+        self.buffer.insert(
+            item,
+            |_, _| -> Result<(), PushError<BufferError, A::Error>> { Ok(()) },
+        )?;
+        if self.buffer.len() >= max_items {
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -1841,24 +1992,23 @@ impl<B, O, C, D, CS> BorrowedUnkeyed<'_, B, O, C, D, CS>
 where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
-    C: Codec + EncodeRun<OrdinaryRecord<C>>,
-    O: Compare<OrdinaryRecord<C>>,
-    for<'items> C: EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
-    for<'items> O: Compare<<&'items mut B as ChunkBuffer>::Item>,
+    C: Codec
+        + EncodeRun<OrdinaryRecord<C>>
+        + for<'items> EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
+    O: Compare<OrdinaryRecord<C>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
     for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>,
 {
     /// Insert an input and spill when the borrowed storage reaches its item limit.
     ///
     /// # Errors
-    /// Returns any error from completing a run.
-    pub fn push<I>(&mut self, input: I) -> Result<(), MergeError<C::Error>>
+    /// Returns a storage preparation or run completion error. A failed preflush
+    /// does not insert the input; a failed postflush leaves it in storage.
+    /// Earlier successful runs and reservations are not rolled back.
+    pub fn push<I>(&mut self, input: I) -> Result<(), PushError<B::Error, MergeError<C::Error>>>
     where
-        B: Extend<I>,
+        B: StageInput<I>,
     {
-        let FlushStrategy::Items { max_items } = self.flush else {
-            unreachable!("borrowed item-limited sorter requires an item limit");
-        };
-        self.session.push_borrowed_item(input, max_items)
+        self.session.push_borrowed_item(input, self.flush)
     }
 
     /// Commit any residual items and return output that does not borrow storage.
@@ -1872,22 +2022,16 @@ where
 }
 
 fn measured_peak<'items, B, O, C, CS>(
-    session: &'items Session<ArenaBuffer<'_, B>, UnkeyedAccumulator<O, C, CS>>,
+    _storage: &'items B,
+    accumulator: &UnkeyedAccumulator<O, C, CS>,
     report: &BufferMemory,
 ) -> usize
 where
     &'items mut B: ChunkBuffer,
     CS: EstimateSortMemory<<&'items mut B as ChunkBuffer>::Item>,
 {
-    let sort = session
-        .accumulator
-        .chunk_sort
-        .sort_memory(report.item_count, &());
-    unkeyed_peak(
-        report,
-        &sort,
-        session.accumulator.merge_config.write_buffer_bytes,
-    )
+    let sort = accumulator.chunk_sort.sort_memory(report.item_count, &());
+    unkeyed_peak(report, &sort, accumulator.merge_config.write_buffer_bytes)
 }
 
 fn unkeyed_peak(
@@ -1910,33 +2054,39 @@ impl<B, O, C, D, CS> MeasuredUnkeyed<'_, B, O, C, D, CS>
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
-    C: Codec + EncodeRun<OrdinaryRecord<C>>,
-    O: Compare<OrdinaryRecord<C>>,
-    for<'items> C: EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
-    for<'items> O: Compare<<&'items mut B as ChunkBuffer>::Item>,
+    C: Codec
+        + EncodeRun<OrdinaryRecord<C>>
+        + for<'items> EncodeRun<<&'items mut B as ChunkBuffer>::Item>,
+    O: Compare<OrdinaryRecord<C>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
     for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>
         + EstimateSortMemory<<&'items mut B as ChunkBuffer>::Item>,
 {
     /// Insert an input and spill when its measured window reaches the budget.
     ///
     /// # Errors
-    /// Returns any error from completing a run.
-    pub fn push<I>(&mut self, input: I) -> Result<(), MergeError<C::Error>>
+    /// Returns a storage preparation or run completion error. Failed preflush
+    /// or preparation does not insert the input; a failed postflush leaves it
+    /// in storage. Earlier completed runs and reservations are not rolled back.
+    pub fn push<I>(&mut self, input: I) -> Result<(), PushError<B::Error, MergeError<C::Error>>>
     where
-        B: Extend<I> + ProjectBufferMemory<I>,
+        B: StageInput<I, Projection = BufferMemory>,
     {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!("measured sorter requires a byte limit");
-        };
-        let report = self.session.buffer().memory_after(&input);
-        let peak = measured_peak(&self.session, &report);
-        if !self.session.buffer().is_empty() && peak >= budget {
-            self.session.commit()?;
-        }
-        self.session.buffer.extend([input]);
+        let budget = self.flush;
+        let storage = &mut *self.session.buffer.storage;
+        let accumulator = &mut self.session.accumulator;
+        storage.insert(
+            input,
+            |storage, report| -> Result<(), PushError<B::Error, MergeError<C::Error>>> {
+                let peak = measured_peak(storage, accumulator, &report);
+                if !storage.is_empty() && peak >= budget {
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                }
+                Ok(())
+            },
+        )?;
         let report = self.session.buffer().memory();
-        if measured_peak(&self.session, &report) >= budget {
-            self.session.commit()?;
+        if measured_peak(self.session.buffer(), &self.session.accumulator, &report) >= budget {
+            self.session.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -1955,11 +2105,12 @@ impl<B, O, C, D, CS> BorrowedKeyed<'_, B, O, C, D, CS>
 where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
-    C: KeyedCodec + EncodeKeyedRun<KeyedRecord<C>>,
-    O: Compare<KeyedRecord<C>>,
-    for<'items> C: EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
-    for<'items> O: DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
-        + Compare<<&'items mut B as ChunkBuffer>::Item>,
+    C: KeyedCodec
+        + EncodeKeyedRun<KeyedRecord<C>>
+        + for<'items> EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
+    O: Compare<KeyedRecord<C>>
+        + for<'items> DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
+        + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
     for<'items, 'order> CS: ChunkSorter<
             crate::key::Keyed<usize, C::Key>,
             KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
@@ -1968,15 +2119,14 @@ where
     /// Insert an input into borrowed storage.
     ///
     /// # Errors
-    /// Returns a run completion error.
-    pub fn push<I>(&mut self, input: I) -> Result<(), MergeError<C::Error>>
+    /// Returns a storage preparation or run completion error. A failed preflush
+    /// does not insert the input; a failed postflush leaves it in storage.
+    /// Earlier successful runs and reservations are not rolled back.
+    pub fn push<I>(&mut self, input: I) -> Result<(), PushError<B::Error, MergeError<C::Error>>>
     where
-        B: Extend<I>,
+        B: StageInput<I>,
     {
-        let FlushStrategy::Items { max_items } = self.flush else {
-            unreachable!("borrowed item-limited sorter requires an item limit");
-        };
-        self.session.push_borrowed_item(input, max_items)
+        self.session.push_borrowed_item(input, self.flush)
     }
 
     /// Finish and return output independent of the storage loan.
@@ -1993,27 +2143,34 @@ impl<B, O, C, D, CS> Sorter<(), O, C, (), D, CS, Keyed, MeasuredArena<'_, B>>
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
-    C: KeyedCodec + EncodeKeyedRun<KeyedRecord<C>>,
-    O: Compare<KeyedRecord<C>>,
-    for<'items> C: EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
-    for<'items> O: DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
-        + Compare<<&'items mut B as ChunkBuffer>::Item>,
-    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>,
-    for<'items, 'order> CS: ChunkSorter<
+    C: KeyedCodec
+        + EncodeKeyedRun<KeyedRecord<C>>
+        + for<'items> EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
+    O: Compare<KeyedRecord<C>>
+        + for<'items> DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
+        + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
+    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>
+        + for<'items, 'order> ChunkSorter<
             crate::key::Keyed<usize, C::Key>,
             KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
         >,
 {
+    /// Admit a borrowed input under the measured byte budget.
+    ///
+    /// # Errors
+    /// Returns a storage preparation or run completion error. A failed
+    /// preflush or preparation does not insert the input; a failed postflush
+    /// leaves it in storage. Completed runs and reservations are not rolled back.
     #[doc(hidden)]
-    pub fn push<'input, I: ?Sized>(&mut self, input: &'input I) -> Result<(), MergeError<C::Error>>
+    pub fn push<'input, I: ?Sized>(
+        &mut self,
+        input: &'input I,
+    ) -> Result<(), PushError<B::Error, MergeError<C::Error>>>
     where
-        B: Extend<&'input I> + ProjectBufferMemory<&'input I>,
+        B: StageInput<&'input I, Projection = BufferMemory>,
         O: EstimateKeyMemory<I>,
     {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!("measured sorter requires a byte limit");
-        };
-        self.session.push_keyed_measured(input, budget)
+        self.session.push_keyed_measured(input, self.flush)
     }
 
     #[doc(hidden)]
@@ -2028,18 +2185,26 @@ where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
 {
-    fn push_borrowed_item<I, E>(&mut self, input: I, max_items: usize) -> Result<(), E>
+    fn push_borrowed_item<I, E>(
+        &mut self,
+        input: I,
+        max_items: usize,
+    ) -> Result<(), PushError<B::Error, E>>
     where
-        B: Extend<I>,
+        B: StageInput<I>,
         for<'items> A: AccumulateItems<<&'items mut B as ChunkBuffer>::Item, Error = E>,
     {
-        let current = self.buffer().len();
-        if current != 0 && current >= max_items {
-            self.commit()?;
-        }
-        self.buffer.extend([input]);
+        let storage = &mut *self.buffer.storage;
+        let accumulator = &mut self.accumulator;
+        storage.insert(input, |storage, _| -> Result<(), PushError<B::Error, E>> {
+            let current = storage.len();
+            if current != 0 && current >= max_items {
+                commit_parts(storage, accumulator).map_err(PushError::Run)?;
+            }
+            Ok(())
+        })?;
         if self.buffer().len() >= max_items {
-            self.commit()?;
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -2061,18 +2226,8 @@ impl<B, A> Session<B, A> {
         for<'items> &'items mut B::Storage: ChunkBuffer,
         for<'items> A: AccumulateItems<<&'items mut B::Storage as ChunkBuffer>::Item, Error = E>,
     {
-        if self.buffer().is_empty() {
-            return Ok(());
-        }
-
         let storage = self.buffer.storage_mut();
-        {
-            let mut items = ChunkBuffer::items(&mut *storage);
-            self.accumulator.accumulate(items.as_mut())?;
-        }
-
-        ChunkBuffer::clear(storage);
-        Ok(())
+        commit_parts(storage, &mut self.accumulator)
     }
 
     fn finish<E, F>(mut self) -> Result<F, E>
@@ -2090,25 +2245,50 @@ impl<B, A> Session<B, A> {
     }
 }
 
+fn commit_parts<B, A, E>(storage: &mut B, accumulator: &mut A) -> Result<(), E>
+where
+    B: Buffer,
+    for<'items> &'items mut B: ChunkBuffer,
+    for<'items> A: AccumulateItems<<&'items mut B as ChunkBuffer>::Item, Error = E>,
+{
+    if storage.is_empty() {
+        return Ok(());
+    }
+
+    {
+        let mut items = ChunkBuffer::items(&mut *storage);
+        accumulator.accumulate(items.as_mut())?;
+    }
+
+    ChunkBuffer::clear(storage);
+    Ok(())
+}
+
 impl<T, SK, Cod, Cmp, CS, M> Session<OwnedBuffer<T>, RunAccumulator<SK, Cod, Cmp, CS, M>> {
-    fn push<E>(&mut self, item: T, policy: &FlushStrategy) -> Result<(), E>
+    fn push<E>(&mut self, item: T, policy: &FlushStrategy) -> Result<(), PushError<BufferError, E>>
     where
         RunAccumulator<SK, Cod, Cmp, CS, M>: AccumulateItems<T, Error = E>,
     {
         let write_buffer_bytes = self.accumulator.merge_config.write_buffer_bytes;
-        if !self.buffer.is_empty()
-            && policy.should_flush_before_push(&self.buffer, write_buffer_bytes)
-        {
-            self.commit()?;
-        }
-
-        if matches!(policy, FlushStrategy::FixedSize { .. }) {
-            self.buffer.reserve_for_push();
-        }
-        self.buffer.extend([item]);
+        let accumulator = &mut self.accumulator;
+        self.buffer.insert(
+            item,
+            |storage, projection| -> Result<(), PushError<BufferError, E>> {
+                let preflush = match policy {
+                    FlushStrategy::FixedSize { budget } => {
+                        FlushStrategy::fixed_size_peak(&projection, write_buffer_bytes) >= *budget
+                    }
+                    _ => false,
+                };
+                if !storage.is_empty() && preflush {
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                }
+                Ok(())
+            },
+        )?;
 
         if policy.should_flush_after_push(&self.buffer, write_buffer_bytes) {
-            self.commit()?;
+            self.commit().map_err(PushError::Run)?;
         }
 
         Ok(())
@@ -2237,7 +2417,7 @@ impl Accounting for () {
 }
 
 impl ByteAccounting {
-    fn empty() -> Self {
+    const fn empty() -> Self {
         Self {
             payload_heap: Some(0),
             retained_keys: Some(0),
@@ -2287,11 +2467,9 @@ where
     type Final = KeyedRunMerge<C, O, (), Keyed>;
 
     fn accumulate(&mut self, items: &mut [T]) -> Result<(), Self::Error> {
-        let required = items.len();
-        let requested = growth_target(&self.pending, required).expect("entry capacity overflow");
-        if requested > self.pending.capacity() {
-            self.pending.reserve_exact(requested - self.pending.len());
-        }
+        reserve_pending(&mut self.pending, items.len())?;
+        // If a failed commit is retried, cached keys assume the storage presents
+        // the same records at the same slots; arbitrary adapters need not do so.
         let comparison = KeyedEntryCompare::new(items, &self.order);
         comparison.prepare_missing_keys(&mut self.pending);
         self.accounting.prepared();
@@ -2355,7 +2533,7 @@ pub trait VisitSortedItems {
 }
 
 impl<I> Sorted<I> {
-    fn new(source: I) -> Self {
+    const fn new(source: I) -> Self {
         Self { source }
     }
 
@@ -2434,8 +2612,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing to disk fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<Cod::Error>> {
+    /// Returns a storage or run error. Failed preflush or reservation does not
+    /// insert the input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<Cod::Error>>> {
         self.session.push(item, &self.flush)
     }
 
@@ -2480,8 +2659,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if flushing to disk fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<Cod::Error>> {
+    /// Returns a storage or run error. Failed preflush or reservation does not
+    /// insert the input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<Cod::Error>>> {
         self.session.push(item, &self.flush)
     }
 
@@ -2511,13 +2691,14 @@ impl<B, O, C, CS> Session<ArenaBuffer<'_, B>, OrderedAccumulator<O, C, CS, ByteA
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
-    C: KeyedCodec + EncodeKeyedRun<KeyedRecord<C>>,
-    O: Compare<KeyedRecord<C>>,
-    for<'items> C: EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
-    for<'items> O: DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
-        + Compare<<&'items mut B as ChunkBuffer>::Item>,
-    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>,
-    for<'items, 'order> CS: ChunkSorter<
+    C: KeyedCodec
+        + EncodeKeyedRun<KeyedRecord<C>>
+        + for<'items> EncodeKeyedRun<<&'items mut B as ChunkBuffer>::Item>,
+    O: Compare<KeyedRecord<C>>
+        + for<'items> DeriveKey<<&'items mut B as ChunkBuffer>::Item, StoredKey = C::Key>
+        + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
+    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>
+        + for<'items, 'order> ChunkSorter<
             crate::key::Keyed<usize, C::Key>,
             KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
         >,
@@ -2526,23 +2707,28 @@ where
         &mut self,
         input: &'input I,
         budget: usize,
-    ) -> Result<(), MergeError<C::Error>>
+    ) -> Result<(), PushError<B::Error, MergeError<C::Error>>>
     where
-        B: Extend<&'input I> + ProjectBufferMemory<&'input I>,
+        B: StageInput<&'input I, Projection = BufferMemory>,
         O: EstimateKeyMemory<I>,
     {
         let key = self.accumulator.order.estimate_key_memory(input);
         let mut projected = self.accumulator.accounting.clone();
         projected.include_key(&key);
-        let report = self.buffer().memory_after(&input);
-        let peak = self
-            .accumulator
-            .keyed_peak(&report, &projected)
-            .unwrap_or(usize::MAX);
-        if !self.buffer().is_empty() && peak >= budget {
-            self.commit()?;
-        }
-        self.buffer.extend([input]);
+        let storage = &mut *self.buffer.storage;
+        let accumulator = &mut self.accumulator;
+        storage.insert(
+            input,
+            |storage, report| -> Result<(), PushError<B::Error, MergeError<C::Error>>> {
+                let peak = accumulator
+                    .keyed_peak(&report, &projected)
+                    .unwrap_or(usize::MAX);
+                if !storage.is_empty() && peak >= budget {
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                }
+                Ok(())
+            },
+        )?;
         self.accumulator.accounting.include_key(&key);
         let report = self.buffer().memory();
         let peak = self
@@ -2550,7 +2736,7 @@ where
             .keyed_peak(&report, &self.accumulator.accounting)
             .unwrap_or(usize::MAX);
         if peak >= budget {
-            self.commit()?;
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -2564,8 +2750,8 @@ where
         + EstimateKeyMemory<T>
         + Compare<T>
         + Compare<KeyedRecord<C>>,
-    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>,
-    for<'a> CS: ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
+    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>
+        + for<'a> ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
 {
     fn peak(&self, additional: usize, accounting: &ByteAccounting) -> Option<usize> {
         let count = self.buffer.items.len().checked_add(additional)?;
@@ -2672,26 +2858,35 @@ where
         + EstimateKeyMemory<T>
         + Compare<T>
         + Compare<KeyedRecord<C>>,
-    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>,
-    for<'a> CS: ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
+    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>
+        + for<'a> ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
 {
-    fn push_measured(&mut self, item: T, budget: usize) -> Result<(), MergeError<C::Error>> {
+    fn push_measured(
+        &mut self,
+        item: T,
+        budget: usize,
+    ) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
         let heap = item.get_heap_size();
         let key = self.accumulator.order.estimate_key_memory(&item);
         let mut projected = self.accumulator.accounting.clone();
         projected.include(heap, &key);
         let peak = self.peak(1, &projected).unwrap_or(usize::MAX);
-        if !self.buffer.is_empty() && peak >= budget {
-            self.commit()?;
-        }
-        self.buffer.reserve_for_push();
-        self.buffer.extend([item]);
+        let accumulator = &mut self.accumulator;
+        self.buffer.insert(
+            item,
+            |storage, _| -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+                if !storage.is_empty() && peak >= budget {
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                }
+                Ok(())
+            },
+        )?;
         self.accumulator.accounting.include(heap, &key);
         let peak = self
             .peak(0, &self.accumulator.accounting)
             .unwrap_or(usize::MAX);
         if peak >= budget {
-            self.commit()?;
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -2709,9 +2904,10 @@ where
     /// Add an item, spilling when the configured count is reached.
     ///
     /// # Errors
-    /// Returns an error if spilling fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        self.session.push_item(item, &self.flush)
+    /// Returns a storage or run error. Failed reservation does not insert the
+    /// input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_item(item, self.flush)
     }
 
     /// Finish the remaining run and return the merged output.
@@ -2747,17 +2943,26 @@ where
         )
     }
 
-    fn push_measured(&mut self, item: T, budget: usize) -> Result<(), MergeError<C::Error>> {
+    fn push_measured(
+        &mut self,
+        item: T,
+        budget: usize,
+    ) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
         let heap = item.get_heap_size();
         let peak = self.owned_peak(1, heap);
-        if !self.buffer.is_empty() && peak >= budget {
-            self.commit()?;
-        }
-        self.buffer.reserve_for_push();
-        self.buffer.extend([item]);
-        self.buffer.active_bytes = self.buffer.active_bytes.saturating_add(heap);
+        let accumulator = &mut self.accumulator;
+        let measured = MeasuredInput { input: item, heap };
+        self.buffer.insert(
+            measured,
+            |storage, _| -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+                if !storage.is_empty() && peak >= budget {
+                    commit_parts(storage, accumulator).map_err(PushError::Run)?;
+                }
+                Ok(())
+            },
+        )?;
         if self.owned_peak(0, 0) >= budget {
-            self.commit()?;
+            self.commit().map_err(PushError::Run)?;
         }
         Ok(())
     }
@@ -2773,12 +2978,10 @@ where
     /// Add an item under the modeled byte budget.
     ///
     /// # Errors
-    /// Returns an error if spilling fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!("measured sorter requires a byte limit");
-        };
-        self.session.push_measured(item, budget)
+    /// Returns a storage or run error. Failed preflush or reservation does not
+    /// insert the input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_measured(item, self.flush)
     }
 
     /// Finish the remaining run and return the merged output.
@@ -2804,9 +3007,10 @@ where
     /// Add an item, spilling when the configured count is reached.
     ///
     /// # Errors
-    /// Returns an error if spilling fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        self.session.push_item(item, &self.flush)
+    /// Returns a storage or run error. Failed reservation does not insert the
+    /// input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_item(item, self.flush)
     }
 
     /// Finish the remaining run and return the merged output.
@@ -2828,18 +3032,16 @@ where
         + EstimateKeyMemory<T>
         + Compare<T>
         + Compare<KeyedRecord<C>>,
-    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>,
-    for<'a> CS: ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
+    CS: EstimateSortMemory<crate::key::Keyed<usize, C::Key>>
+        + for<'a> ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
 {
     /// Add an item under the modeled byte budget.
     ///
     /// # Errors
-    /// Returns an error if spilling fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!()
-        };
-        self.session.push_measured(item, budget)
+    /// Returns a storage or run error. Failed preflush or reservation does not
+    /// insert the input; failed postflush retains it. No earlier work is rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_measured(item, self.flush)
     }
 
     /// Finish remaining runs and return the merged output.
@@ -2861,19 +3063,19 @@ where
         + EstimateKeyMemory<T>
         + Compare<T>
         + Compare<KeyedRecord<C>>,
-    CS: SummarizeSortInput<T> + EstimateSortMemory<crate::key::Keyed<usize, C::Key>, CS::Summary>,
-    for<'a> CS: ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
+    CS: SummarizeSortInput<T>
+        + EstimateSortMemory<crate::key::Keyed<usize, C::Key>, CS::Summary>
+        + for<'a> ChunkSorter<crate::key::Keyed<usize, C::Key>, KeyedEntryCompare<'a, T, O>>,
     for<'a> &'a CS::Summary: std::ops::Add<&'a CS::Summary, Output = CS::Summary>,
 {
     /// Add an owned input.
     ///
     /// # Errors
-    /// Returns an error if completing a run fails.
-    pub fn push(&mut self, item: T) -> Result<(), MergeError<C::Error>> {
-        let FlushStrategy::Bytes { budget } = self.flush else {
-            unreachable!()
-        };
-        self.session.push_contextual(item, budget)
+    /// Returns a storage or run error. A failed preflush or reservation does
+    /// not insert the input; a failed postflush retains it. Completed runs
+    /// and successful reservations are not rolled back.
+    pub fn push(&mut self, item: T) -> Result<(), PushError<BufferError, MergeError<C::Error>>> {
+        self.session.push_contextual(item, self.flush)
     }
 
     /// Finish the sorted output.
@@ -2889,6 +3091,289 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AdmissionStorage<'a> {
+        values: Vec<u64>,
+        failure: Option<&'a str>,
+    }
+
+    impl Buffer for AdmissionStorage<'_> {
+        fn len(&self) -> usize {
+            self.values.len()
+        }
+    }
+
+    impl EstimateBufferMemory for AdmissionStorage<'_> {
+        fn memory(&self) -> BufferMemory {
+            let count = self.values.len();
+            let bytes = count.saturating_mul(8);
+            BufferMemory::new(count, bytes, bytes)
+        }
+    }
+
+    impl<'a> ChunkBuffer for &'a mut AdmissionStorage<'_> {
+        type Item = u64;
+        type Items = &'a mut [u64];
+
+        fn items(self) -> Self::Items {
+            &mut self.values
+        }
+
+        fn clear(self) {
+            self.values.clear();
+        }
+    }
+
+    impl<'a> StageInput<&u64> for AdmissionStorage<'a> {
+        type Error = &'a str;
+        type Projection = BufferMemory;
+
+        fn insert<E, F, Output>(&mut self, input: &u64, before: F) -> Result<Output, E>
+        where
+            E: From<Self::Error>,
+            F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+        {
+            let value = *input;
+            let count = self.values.len().saturating_add(1);
+            let bytes = count.saturating_mul(8);
+            let projection = BufferMemory::new(count, bytes, bytes);
+            let output = before(self, projection)?;
+            if let Some(error) = self.failure {
+                return Err(error.into());
+            }
+            let reserve_error: &'a str = "reserve";
+            self.values.try_reserve(1).map_err(|_| reserve_error)?;
+            self.values.push(value);
+            Ok(output)
+        }
+    }
+
+    impl<'a> StageInput<u64> for AdmissionStorage<'a> {
+        type Error = &'a str;
+        type Projection = BufferMemory;
+
+        fn insert<E, F, Output>(&mut self, input: u64, before: F) -> Result<Output, E>
+        where
+            E: From<Self::Error>,
+            F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+        {
+            self.insert(&input, before)
+        }
+    }
+
+    #[derive(Default)]
+    struct AdmissionRuns {
+        runs: Vec<Vec<u64>>,
+        fail: bool,
+    }
+
+    impl AccumulateItems<u64> for AdmissionRuns {
+        type Error = &'static str;
+        type Final = ();
+
+        fn accumulate(&mut self, items: &mut [u64]) -> Result<(), Self::Error> {
+            if self.fail {
+                return Err("run");
+            }
+            self.runs.push(items.to_vec());
+            Ok(())
+        }
+
+        fn finish(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn borrowed_count_admission_failure_boundaries() {
+        let message = String::from("storage");
+        let mut storage = AdmissionStorage {
+            values: vec![1],
+            failure: Some(&message),
+        };
+        let mut session = Session::new(
+            ArenaBuffer {
+                storage: &mut storage,
+            },
+            AdmissionRuns::default(),
+        );
+        let result = session.push_borrowed_item(&2, 1);
+        assert!(matches!(result, Err(PushError::Storage("storage"))));
+        assert_eq!(session.accumulator.runs, [vec![1]]);
+        assert!(session.buffer().is_empty());
+
+        session.buffer.storage.values.push(3);
+        session.accumulator.fail = true;
+        let result = session.push_borrowed_item(&4, 1);
+        assert!(matches!(result, Err(PushError::Run("run"))));
+        assert_eq!(session.buffer().values, [3]);
+        assert_eq!(session.accumulator.runs, [vec![1]]);
+
+        session.buffer.storage.values.clear();
+        session.buffer.storage.failure = None;
+        let result = session.push_borrowed_item(&5, 1);
+        assert!(matches!(result, Err(PushError::Run("run"))));
+        assert_eq!(session.buffer().values, [5]);
+
+        session.accumulator.fail = false;
+        session.push_borrowed_item(6, 2).expect("owned input");
+        assert!(session.buffer().is_empty());
+        assert_eq!(session.accumulator.runs, [vec![1], vec![5, 6]]);
+    }
+
+    #[test]
+    fn borrowed_keyed_storage_failure_does_not_install_accounting() {
+        let message = String::from("storage");
+        let mut storage = AdmissionStorage {
+            values: Vec::new(),
+            failure: None,
+        };
+        let accumulator = OrderedAccumulator {
+            order: KeyOrder,
+            codec: U64KeyedCodec,
+            chunk_sort: Sequential,
+            merge_config: MergeConfig::default(),
+            runs: Vec::new(),
+            pending: Vec::new(),
+            accounting: ByteAccounting::empty(),
+        };
+        let mut session = Session::new(
+            ArenaBuffer {
+                storage: &mut storage,
+            },
+            accumulator,
+        );
+        session
+            .push_keyed_measured(&1, usize::MAX)
+            .expect("first admission");
+        let before = session.accumulator.accounting.clone();
+        session.buffer.storage.failure = Some(&message);
+        let result = session.push_keyed_measured(&2, usize::MAX);
+        assert!(matches!(result, Err(PushError::Storage("storage"))));
+        assert_eq!(session.buffer().values, [1]);
+        assert_eq!(
+            session.accumulator.accounting.missing_keys,
+            before.missing_keys
+        );
+        assert_eq!(
+            session.accumulator.accounting.derivation_scratch,
+            before.derivation_scratch
+        );
+
+        let result = session.push_keyed_measured(&2, 1);
+        assert!(matches!(result, Err(PushError::Storage("storage"))));
+        assert!(session.buffer().is_empty());
+        assert_eq!(session.accumulator.runs.len(), 1);
+        assert_eq!(session.accumulator.accounting.derivation_scratch, 0);
+    }
+
+    #[test]
+    fn keyed_reservation_failure_preserves_pending_and_accounting() {
+        let mut sorter = Builder::new()
+            .order(KeyOrder)
+            .keyed_codec(U64KeyedCodec)
+            .max_buffer_items(2)
+            .build();
+        sorter.push(3_u64).expect("first input");
+        let comparison = KeyedEntryCompare::new(&sorter.session.buffer.items, &KeyOrder);
+        comparison.prepare_missing_keys(&mut sorter.session.accumulator.pending);
+        FAIL_KEY_RESERVATION.with(|failure| failure.set(true));
+        let result = sorter.push(1);
+        assert!(matches!(
+            result,
+            Err(PushError::Run(MergeError::Buffer(
+                BufferError::CapacityOverflow
+            )))
+        ));
+        assert_eq!(sorter.session.buffer.items, [3, 1]);
+        assert_eq!(sorter.session.accumulator.pending.len(), 1);
+        let entry = sorter
+            .session
+            .accumulator
+            .pending
+            .first()
+            .expect("retained key");
+        assert_eq!((*entry.item(), *entry.stored_key()), (0, 3));
+        assert!(sorter.session.accumulator.runs.is_empty());
+
+        // Owned storage retains slot identity on this retry, unlike arbitrary adapters.
+        sorter.session.commit().expect("retry owned buffer");
+        assert!(sorter.session.accumulator.pending.is_empty());
+        sorter.push(2).expect("new chunk");
+        let output = sorter.finish().expect("finish");
+        let values: Vec<_> = output.map(|value| value.expect("record")).collect();
+        assert_eq!(values, [1, 2, 3]);
+    }
+
+    #[test]
+    fn keyed_reservation_failure_leaves_byte_accounting_unchanged_and_reaches_finish() {
+        let mut accumulator = OrderedAccumulator {
+            order: KeyOrder,
+            codec: U64KeyedCodec,
+            chunk_sort: Sequential,
+            merge_config: MergeConfig::default(),
+            runs: Vec::new(),
+            pending: Vec::new(),
+            accounting: ByteAccounting::empty(),
+        };
+        accumulator
+            .accounting
+            .include_key(&KeyMemory::retained_heap(7).with_derivation_scratch(9));
+        let before = accumulator.accounting.clone();
+        let mut items = [4_u64];
+        FAIL_KEY_RESERVATION.with(|failure| failure.set(true));
+        let result = accumulator.accumulate(&mut items);
+        assert!(matches!(
+            result,
+            Err(MergeError::Buffer(BufferError::CapacityOverflow))
+        ));
+        assert_eq!(accumulator.accounting.retained_keys, before.retained_keys);
+        assert_eq!(accumulator.accounting.missing_keys, before.missing_keys);
+        assert_eq!(
+            accumulator.accounting.derivation_scratch,
+            before.derivation_scratch
+        );
+        assert!(accumulator.pending.is_empty());
+
+        let mut sorter = Builder::new()
+            .order(KeyOrder)
+            .keyed_codec(U64KeyedCodec)
+            .max_buffer_items(2)
+            .build();
+        sorter.push(4_u64).expect("input");
+        FAIL_KEY_RESERVATION.with(|failure| failure.set(true));
+        let result = sorter.finish();
+        assert!(matches!(
+            result,
+            Err(MergeError::Buffer(BufferError::CapacityOverflow))
+        ));
+    }
+
+    #[test]
+    fn stage_owned_and_vec_admission() {
+        let mut owned = OwnedBuffer::new(Some(Box::new(|value: &u32| {
+            usize::try_from(*value).unwrap_or(0)
+        })));
+        let rejected: Result<(), BufferError> =
+            owned.insert(4, |_, _| Err(BufferError::CapacityOverflow));
+        assert!(rejected.is_err());
+        assert_eq!(owned.items.capacity(), 0);
+        assert_eq!(owned.active_bytes, 0);
+        let result: Result<usize, BufferError> = owned.insert(7, |buffer, projection| {
+            assert!(buffer.is_empty());
+            assert_eq!(projection.item_count(), 1);
+            Ok(19)
+        });
+        assert_eq!(result.expect("owned admission succeeds"), 19);
+        assert_eq!(owned.items, [7]);
+        assert_eq!(owned.active_bytes, 7);
+
+        let mut values = Vec::new();
+        let result: Result<&str, BufferError> =
+            StageInput::insert(&mut values, 2, |_, ()| Ok("done"));
+        assert_eq!(result.expect("vector admission succeeds"), "done");
+        assert_eq!(values, [2]);
+    }
 
     #[derive(Clone, Copy)]
     struct U64Codec;
@@ -3055,12 +3540,8 @@ mod tests {
         fn with_current<F>(
             &mut self,
             f: impl FnOnce(&Self::Record) -> F,
-        ) -> Result<F, Self::Error> {
-            let record = self
-                .current
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-            Ok(f(record))
+        ) -> Result<Option<F>, Self::Error> {
+            Ok(self.current.as_ref().map(f))
         }
     }
 
@@ -3145,12 +3626,8 @@ mod tests {
         fn with_current<F>(
             &mut self,
             f: impl FnOnce(&Self::Record) -> F,
-        ) -> Result<F, Self::Error> {
-            let record = self
-                .current
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-            Ok(f(record))
+        ) -> Result<Option<F>, Self::Error> {
+            Ok(self.current.as_ref().map(f))
         }
     }
 
@@ -3163,9 +3640,8 @@ mod tests {
     }
 
     impl<R: Read> KeyedCodecCursor<u8> for U64OnlyKeyedReader<R> {
-        fn current_key(&self) -> Result<u8, Self::Error> {
-            self.current_key
-                .ok_or_else(|| std::io::Error::other("current_key called before advance"))
+        fn current_key(&self) -> Result<Option<u8>, Self::Error> {
+            Ok(self.current_key)
         }
     }
 
@@ -3212,13 +3688,15 @@ mod tests {
 
     type U64Sorter = Sorter<u64, Owned<fn(&u64) -> u64>, U64Codec, Natural, NoDedup, Sequential>;
 
+    const IDENTITY_KEY: fn(&u64) -> u64 = |value| *value;
+
     #[allow(clippy::type_complexity)]
     type U64KeyedSorter =
         Sorter<u64, Owned<fn(&u64) -> u64>, U64KeyedCodec, Natural, NoDedup, Sequential, Keyed>;
 
     fn u64_sorter(max_items: usize) -> U64Sorter {
         Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .max_buffer_items::<u64>(max_items)
             .build()
@@ -3226,7 +3704,7 @@ mod tests {
 
     fn u64_keyed_sorter(max_items: usize) -> U64KeyedSorter {
         Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .keyed_codec(U64KeyedCodec)
             .max_buffer_items::<u64>(max_items)
             .build()
@@ -3236,13 +3714,7 @@ mod tests {
     fn u64_accumulator(
         config: MergeConfig,
     ) -> RunAccumulator<Owned<fn(&u64) -> u64>, U64Codec, Natural, Sequential, Unkeyed> {
-        RunAccumulator::new(
-            Owned((|v: &u64| *v) as fn(&u64) -> u64),
-            U64Codec,
-            Natural,
-            Sequential,
-            config,
-        )
+        RunAccumulator::new(Owned(IDENTITY_KEY), U64Codec, Natural, Sequential, config)
     }
 
     #[allow(clippy::type_complexity)]
@@ -3250,7 +3722,7 @@ mod tests {
         config: MergeConfig,
     ) -> RunAccumulator<Owned<fn(&u64) -> u64>, U64KeyedCodec, Natural, Sequential, Keyed> {
         RunAccumulator::new(
-            Owned((|v: &u64| *v) as fn(&u64) -> u64),
+            Owned(IDENTITY_KEY),
             U64KeyedCodec,
             Natural,
             Sequential,
@@ -3396,7 +3868,10 @@ mod tests {
     #[test]
     fn successful_session_commit_registers_one_run_and_clears_owned_buffer() {
         let mut session = u64_session(MergeConfig::default());
-        session.buffer.extend([3, 1, 2]);
+        for item in [3, 1, 2] {
+            let result: Result<(), BufferError> = session.buffer.insert(item, |_, _| Ok(()));
+            result.expect("admit item");
+        }
         let capacity = session.buffer.items.capacity();
 
         session.commit().expect("commit");
@@ -3415,7 +3890,10 @@ mod tests {
             ..MergeConfig::default()
         };
         let mut session = u64_session(config);
-        session.buffer.extend([3, 1, 2]);
+        for item in [3, 1, 2] {
+            let result: Result<(), BufferError> = session.buffer.insert(item, |_, _| Ok(()));
+            result.expect("admit item");
+        }
 
         let result = session.commit();
 
@@ -3432,7 +3910,10 @@ mod tests {
     #[test]
     fn session_finish_includes_nonempty_residual_chunk() {
         let mut session = u64_session(MergeConfig::default());
-        session.buffer.extend([5, 1, 3]);
+        for item in [5, 1, 3] {
+            let result: Result<(), BufferError> = session.buffer.insert(item, |_, _| Ok(()));
+            result.expect("admit item");
+        }
 
         let merged = session.finish().expect("finish");
 
@@ -3454,7 +3935,7 @@ mod tests {
     fn empty_finish_creates_no_temp_run_artifact() {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let sorter = Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .max_buffer_items::<u64>(2)
             .merge_config(MergeConfig {
@@ -3463,16 +3944,12 @@ mod tests {
             })
             .build();
 
-        let results: Vec<u64> = sorter
-            .finish()
-            .expect("finish")
-            .map(|r| r.expect("read"))
-            .collect();
+        let mut results = sorter.finish().expect("finish").map(|r| r.expect("read"));
         let artifacts = std::fs::read_dir(temp_dir.path())
             .expect("read temp dir")
             .count();
 
-        assert!(results.is_empty());
+        assert!(results.next().is_none());
         assert_eq!(artifacts, 0);
     }
 
@@ -3553,7 +4030,7 @@ mod tests {
     #[test]
     fn byte_budget_sorter_accounts_and_commits_at_existing_threshold() {
         let mut sorter = Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .memory_budget::<u64>(10, |v| usize::try_from(*v).expect("test value fits usize"))
             .build();
@@ -3642,6 +4119,42 @@ mod tests {
             Some(1),
             "the fresh summary excludes the old window"
         );
+    }
+
+    #[test]
+    fn contextual_failed_admission_does_not_install_summary() {
+        let config = MergeConfig {
+            write_buffer_bytes: 1,
+            ..MergeConfig::default()
+        };
+        let mut sorter = Builder::new()
+            .order(Natural)
+            .codec(U64Codec)
+            .chunk_sort(GrowingSummarySort)
+            .merge_config(config)
+            .memory_budget(ByteLimit::new(1000).from_inputs())
+            .build();
+        sorter.push(1_u64).expect("first admission");
+
+        FAIL_OWNED_ADMISSION.with(|fail| fail.set(true));
+        let result = sorter.push(2);
+        assert!(matches!(
+            result,
+            Err(PushError::Storage(BufferError::CapacityOverflow))
+        ));
+        assert_eq!(sorter.session.buffer.items, [1]);
+        assert_eq!(sorter.session.accumulator.accounting, Some(1));
+        assert!(sorter.session.accumulator.runs.is_empty());
+
+        FAIL_OWNED_ADMISSION.with(|fail| fail.set(true));
+        let result = sorter.session.push_contextual(2, 100);
+        assert!(matches!(
+            result,
+            Err(PushError::Storage(BufferError::CapacityOverflow))
+        ));
+        assert!(sorter.session.buffer.items.is_empty());
+        assert_eq!(sorter.session.accumulator.accounting, None);
+        assert_eq!(sorter.session.accumulator.runs.len(), 1);
     }
 
     #[test]
@@ -3774,35 +4287,46 @@ mod tests {
             runs: Vec::new(),
             accounting: None,
         };
-        let mut session = Session::new(OwnedBuffer::new(None), accumulator);
+        let buffer: OwnedBuffer<Vec<u8>> = OwnedBuffer::new(None);
+        let mut session = Session::new(buffer, accumulator);
         let first = Vec::<u8>::with_capacity(8);
         let first_heap = first.get_heap_size();
-        session.insert_measured(MeasuredInput {
+        let first_input = MeasuredInput {
             input: first,
             heap: first_heap,
-            summary: 1,
-        });
+        };
+        let first_result: Result<usize, BufferError> =
+            session.buffer.insert(first_input, |_, _| Ok(1));
+        let first_summary = first_result.expect("admit first");
+        session.accumulator.accounting = Some(first_summary);
         let second = Vec::<u8>::with_capacity(16);
         let second_heap = second.get_heap_size();
         let incoming = MeasuredInput {
             input: second,
             heap: second_heap,
-            summary: 1,
         };
 
         // Replacing one vector slot by two overlaps 1 + 2 slots and both
         // payloads. After transfer only two slots and the same payloads remain.
         let slot = std::mem::size_of::<Vec<u8>>();
-        let projected = session.memory_for(&incoming, None, (0, 0)).peak_bytes();
+        let accumulator = &session.accumulator;
+        let result: Result<usize, BufferError> =
+            session.buffer.insert(incoming, |_, projection| {
+                let query: MemoryQuery<'_, Vec<u8>, _> = MemoryQuery {
+                    accumulator,
+                    evidence: Evidence::Projected(&2),
+                    storage: projection,
+                    summary_heap: 0,
+                };
+                Ok(query.peak_bytes())
+            });
+        let projected = result.expect("admit second");
         assert_eq!(
             projected,
             3 * slot + first_heap + second_heap,
             "pending input and replacement storage overlap"
         );
-        session.insert_measured(MeasuredInput {
-            summary: 2,
-            ..incoming
-        });
+        session.accumulator.accounting = Some(2);
         let current = session.heap_report().memory();
         assert_eq!(
             current.spill_peak_bytes,
@@ -3905,12 +4429,8 @@ mod tests {
     #[test]
     fn sort_empty_input() {
         let sorter = u64_sorter(100);
-        let results: Vec<u64> = sorter
-            .finish()
-            .expect("finish")
-            .map(|r| r.expect("read"))
-            .collect();
-        assert!(results.is_empty());
+        let mut results = sorter.finish().expect("finish").map(|r| r.expect("read"));
+        assert!(results.next().is_none());
     }
 
     #[test]
@@ -3930,7 +4450,7 @@ mod tests {
     #[test]
     fn sort_with_reverse_comparator() {
         let mut sorter = Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .compare(Reverse(Natural))
             .max_buffer_items::<u64>(3)
@@ -3950,7 +4470,7 @@ mod tests {
     #[test]
     fn sort_with_dedup() {
         let mut sorter = Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .dedup(AdjacentDedup::new(|a: &u64, b: &u64| a == b))
             .max_buffer_items::<u64>(3)
@@ -4019,7 +4539,7 @@ mod tests {
     #[test]
     fn sort_with_byte_budget() {
         let mut sorter = Builder::new()
-            .key(Owned((|v: &u64| *v) as fn(&u64) -> u64))
+            .key(Owned(IDENTITY_KEY))
             .codec(U64Codec)
             .fixed_size_budget::<u64>(24)
             .build();
@@ -4073,8 +4593,9 @@ mod tests {
                 // Singleton spill: 8 + writer. Two items: 16 + writer.
                 // Growing one slot to two overlaps 8 + 16 = 24 bytes,
                 // less than every writer-dominated budget in this case.
-                let peak = writer_bytes + 16;
-                let budget = peak + boundary - 1;
+                let peak = writer_bytes.checked_add(16).expect("bounded writer size");
+                let budget = peak.checked_add(boundary).and_then(|n| n.checked_sub(1))
+                    .expect("bounded budget");
                 let config = MergeConfig {
                     write_buffer_bytes: writer_bytes,
                     ..MergeConfig::default()

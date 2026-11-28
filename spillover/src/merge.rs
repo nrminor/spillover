@@ -40,7 +40,7 @@ use crate::{
         KeyedCodecWriter, TakeOwned,
     },
     compare::Compare,
-    sorter::VisitSortedItems,
+    sorter::{BufferError, VisitSortedItems},
 };
 
 /// Errors that can occur during merge operations.
@@ -57,6 +57,9 @@ pub enum MergeError<CE> {
 
     /// A codec operation failed.
     Codec(CE),
+
+    /// Buffer capacity calculation or reservation failed during run preparation.
+    Buffer(BufferError),
 }
 
 impl<CE: std::fmt::Display> std::fmt::Display for MergeError<CE> {
@@ -66,6 +69,7 @@ impl<CE: std::fmt::Display> std::fmt::Display for MergeError<CE> {
             Self::TruncatedEntry => write!(f, "sorted run ended with a partial record"),
             Self::MissingCurrent => write!(f, "selected cursor has no current record"),
             Self::Codec(e) => write!(f, "failed to decode entry from sorted run: {e}"),
+            Self::Buffer(e) => write!(f, "run buffer error: {e}"),
         }
     }
 }
@@ -76,6 +80,7 @@ impl<CE: std::error::Error + 'static> std::error::Error for MergeError<CE> {
             Self::Io(e) => Some(e),
             Self::TruncatedEntry | Self::MissingCurrent => None,
             Self::Codec(e) => Some(e),
+            Self::Buffer(e) => Some(e),
         }
     }
 }
@@ -83,6 +88,12 @@ impl<CE: std::error::Error + 'static> std::error::Error for MergeError<CE> {
 impl<CE> From<std::io::Error> for MergeError<CE> {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+impl<CE> From<BufferError> for MergeError<CE> {
+    fn from(err: BufferError) -> Self {
+        Self::Buffer(err)
     }
 }
 
@@ -130,7 +141,7 @@ impl MergeConfig {
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
-            max_fan_in: NonZeroUsize::new(128).expect("128 is not zero"),
+            max_fan_in: NonZeroUsize::MIN.saturating_add(127),
             read_buffer_bytes: 64 * 1024,
             write_buffer_bytes: 64 * 1024,
             temp_dir: None,
@@ -139,6 +150,7 @@ impl Default for MergeConfig {
 }
 
 /// A sorted run that has been written to a temporary file on disk.
+///
 /// The file handle is closed after writing; the path is retained
 /// for reopening during the merge. The temp file is automatically
 /// deleted when the `SortedRun` is dropped.
@@ -294,7 +306,7 @@ where
 impl<C: Codec, Cmp> RunMerger<C, Cmp> {
     /// Create a new merger.
     #[must_use]
-    pub fn new(codec: C, cmp: Cmp, config: MergeConfig) -> Self {
+    pub const fn new(codec: C, cmp: Cmp, config: MergeConfig) -> Self {
         Self { codec, cmp, config }
     }
 
@@ -490,13 +502,13 @@ trait MergeContext {
 
     fn config(&self) -> &MergeConfig;
     fn open(&self, reader: RunReader) -> Result<Self::Cursor, Self::Error>;
-    fn current_key(&self, cursor: &Self::Cursor) -> Result<Self::Key, Self::Error>;
+    fn current_key(&self, cursor: &Self::Cursor) -> MergeResult<Self::Key, Self::Error>;
     fn compare(
         &self,
         readers: &mut [Self::Cursor],
         left: &HeapEntry<Self::Key>,
         right: &HeapEntry<Self::Key>,
-    ) -> Result<Ordering, Self::Error>;
+    ) -> MergeResult<Ordering, Self::Error>;
 }
 
 impl<M: MergeContext> MergeContext for &M {
@@ -512,7 +524,7 @@ impl<M: MergeContext> MergeContext for &M {
         M::open(self, reader)
     }
 
-    fn current_key(&self, cursor: &Self::Cursor) -> Result<Self::Key, Self::Error> {
+    fn current_key(&self, cursor: &Self::Cursor) -> MergeResult<Self::Key, Self::Error> {
         M::current_key(self, cursor)
     }
 
@@ -521,7 +533,7 @@ impl<M: MergeContext> MergeContext for &M {
         readers: &mut [Self::Cursor],
         left: &HeapEntry<Self::Key>,
         right: &HeapEntry<Self::Key>,
-    ) -> Result<Ordering, Self::Error> {
+    ) -> MergeResult<Ordering, Self::Error> {
         M::compare(self, readers, left, right)
     }
 }
@@ -543,7 +555,7 @@ where
         self.codec.cursor(reader)
     }
 
-    fn current_key(&self, _cursor: &Self::Cursor) -> Result<(), Self::Error> {
+    fn current_key(&self, _cursor: &Self::Cursor) -> MergeResult<(), Self::Error> {
         Ok(())
     }
 
@@ -552,7 +564,7 @@ where
         readers: &mut [Self::Cursor],
         left: &HeapEntry<()>,
         right: &HeapEntry<()>,
-    ) -> Result<Ordering, Self::Error> {
+    ) -> MergeResult<Ordering, Self::Error> {
         let ordering = compare_records(readers, left.source, right.source, &self.cmp)?;
         Ok(ordering.then_with(|| left.source.cmp(&right.source)))
     }
@@ -584,8 +596,11 @@ where
         self.codec.keyed_cursor(reader)
     }
 
-    fn current_key(&self, cursor: &Self::Cursor) -> Result<Self::Key, Self::Error> {
-        cursor.current_key()
+    fn current_key(&self, cursor: &Self::Cursor) -> MergeResult<Self::Key, Self::Error> {
+        cursor
+            .current_key()
+            .map_err(MergeError::Codec)?
+            .ok_or(MergeError::MissingCurrent)
     }
 
     fn compare(
@@ -593,7 +608,7 @@ where
         readers: &mut [Self::Cursor],
         left: &HeapEntry<Self::Key>,
         right: &HeapEntry<Self::Key>,
-    ) -> Result<Ordering, Self::Error> {
+    ) -> MergeResult<Ordering, Self::Error> {
         let key_ordering = self.primary.compare(&left.key, &right.key);
         compare_keyed_records(readers, left, right, key_ordering, &self.secondary)
     }
@@ -617,8 +632,11 @@ where
         self.codec.keyed_cursor(reader)
     }
 
-    fn current_key(&self, cursor: &Self::Cursor) -> Result<Self::Key, Self::Error> {
-        cursor.current_key()
+    fn current_key(&self, cursor: &Self::Cursor) -> MergeResult<Self::Key, Self::Error> {
+        cursor
+            .current_key()
+            .map_err(MergeError::Codec)?
+            .ok_or(MergeError::MissingCurrent)
     }
 
     fn compare(
@@ -626,7 +644,7 @@ where
         readers: &mut [Self::Cursor],
         left: &HeapEntry<Self::Key>,
         right: &HeapEntry<Self::Key>,
-    ) -> Result<Ordering, Self::Error> {
+    ) -> MergeResult<Ordering, Self::Error> {
         let order = &self.primary;
         let key_ordering = order.compare_keys(&left.key, &right.key);
         compare_keyed_records(readers, left, right, key_ordering, order)
@@ -639,7 +657,7 @@ fn compare_keyed_records<R, K, Cmp>(
     right: &HeapEntry<K>,
     key_ordering: Ordering,
     item_cmp: &Cmp,
-) -> Result<Ordering, R::Error>
+) -> MergeResult<Ordering, R::Error>
 where
     R: CodecCursor,
     Cmp: Compare<R::Record>,
@@ -687,14 +705,14 @@ where
     }
 }
 
-// Both indices identify positioned cursors. The split keeps their short-lived
-// mutable loans disjoint even when record access performs lazy decoding.
+// Both indices identify positioned cursors. Disjoint mutable loans allow
+// record access to perform lazy decoding independently.
 fn compare_records<R, Cmp>(
     readers: &mut [R],
     left: usize,
     right: usize,
     cmp: &Cmp,
-) -> Result<Ordering, R::Error>
+) -> MergeResult<Ordering, R::Error>
 where
     R: CodecCursor,
     Cmp: Compare<R::Record>,
@@ -702,16 +720,18 @@ where
     if left == right {
         return Ok(Ordering::Equal);
     }
-    let (left_reader, right_reader) = if left < right {
-        let (before, after) = readers.split_at_mut(right);
-        (&mut before[left], &mut after[0])
-    } else {
-        let (before, after) = readers.split_at_mut(left);
-        (&mut after[0], &mut before[right])
-    };
-    left_reader.with_current(|left_record| {
-        right_reader.with_current(|right_record| cmp.compare(left_record, right_record))
-    })?
+    let [left_reader, right_reader] = readers
+        .get_disjoint_mut([left, right])
+        .map_err(|_| MergeError::MissingCurrent)?;
+    let right_result = left_reader
+        .with_current(|left_record| {
+            right_reader.with_current(|right_record| cmp.compare(left_record, right_record))
+        })
+        .map_err(MergeError::Codec)?
+        .ok_or(MergeError::MissingCurrent)?;
+    right_result
+        .map_err(MergeError::Codec)?
+        .ok_or(MergeError::MissingCurrent)
 }
 
 struct HeapEntry<K> {
@@ -747,15 +767,17 @@ impl<R: CodecCursor, K> Selection<R, K> {
     where
         M: MergeContext<Cursor = R, Key = K, Error = R::Error>,
     {
-        let cursor = &mut self.readers[source];
+        let cursor = self
+            .readers
+            .get_mut(source)
+            .ok_or(MergeError::MissingCurrent)?;
         let positioned = cursor.advance().map_err(MergeError::Codec)?;
         if positioned {
-            let key = context.current_key(cursor).map_err(MergeError::Codec)?;
+            let key = context.current_key(cursor)?;
             let entry = HeapEntry { source, key };
             heap_push_by(&mut self.heap, entry, |left, right| {
                 context.compare(&mut self.readers, left, right)
-            })
-            .map_err(MergeError::Codec)?;
+            })?;
         }
         Ok(())
     }
@@ -767,7 +789,6 @@ impl<R: CodecCursor, K> Selection<R, K> {
         heap_pop_by(&mut self.heap, |left, right| {
             context.compare(&mut self.readers, left, right)
         })
-        .map_err(MergeError::Codec)
     }
 
     fn with_record<Output, FE>(
@@ -775,58 +796,75 @@ impl<R: CodecCursor, K> Selection<R, K> {
         winner: &HeapEntry<K>,
         visit: impl FnOnce(&R::Record) -> Result<Output, FE>,
     ) -> Result<Output, SortedItemsError<MergeError<R::Error>, FE>> {
-        let visited = self.readers[winner.source]
+        let reader = self
+            .readers
+            .get_mut(winner.source)
+            .ok_or(SortedItemsError::Source(MergeError::MissingCurrent))?;
+        let visited = reader
             .with_current(visit)
             .map_err(MergeError::Codec)
-            .map_err(SortedItemsError::Source)?;
+            .map_err(SortedItemsError::Source)?
+            .ok_or(SortedItemsError::Source(MergeError::MissingCurrent))?;
         visited.map_err(SortedItemsError::Sink)
     }
 }
 
 // The caller supplies a min-heap and a consistent ordering for its live entries.
 // Failed comparisons may leave the heap unordered; the execution then drops it.
-fn heap_push_by<T, E>(
+fn heap_push_by<T, CE>(
     heap: &mut Vec<T>,
     entry: T,
-    mut compare: impl FnMut(&T, &T) -> Result<Ordering, E>,
-) -> Result<(), E> {
+    mut compare: impl FnMut(&T, &T) -> MergeResult<Ordering, CE>,
+) -> MergeResult<(), CE> {
     let mut child = heap.len();
     heap.push(entry);
-    while child > 0 {
-        let parent = (child - 1) / 2;
-        let ordering = compare(&heap[child], &heap[parent])?;
+    while let Some(previous) = child.checked_sub(1) {
+        let parent = previous / 2;
+        let child_entry = heap.get(child).ok_or(MergeError::MissingCurrent)?;
+        let parent_entry = heap.get(parent).ok_or(MergeError::MissingCurrent)?;
+        let ordering = compare(child_entry, parent_entry)?;
         if !ordering.is_lt() {
             break;
         }
+        // Both indices were validated above and are distinct.
         heap.swap(child, parent);
         child = parent;
     }
     Ok(())
 }
 
-fn heap_pop_by<T, E>(
+fn heap_pop_by<T, CE>(
     heap: &mut Vec<T>,
-    mut compare: impl FnMut(&T, &T) -> Result<Ordering, E>,
-) -> Result<Option<T>, E> {
+    mut compare: impl FnMut(&T, &T) -> MergeResult<Ordering, CE>,
+) -> MergeResult<Option<T>, CE> {
     if heap.is_empty() {
         return Ok(None);
     }
     let winner = heap.swap_remove(0);
     let mut parent = 0;
-    // Indices below len / 2 are exactly the nodes with children.
+    // Indices below len / 2 are exactly the nodes with children. Thus
+    // 2 * parent + 1 is below len and representable, including for ZSTs.
     while parent < heap.len() / 2 {
-        let mut child = parent * 2 + 1;
-        let right = child + 1;
-        if right < heap.len() {
-            let ordering = compare(&heap[right], &heap[child])?;
+        let mut child = (parent << 1) | 1;
+        let left_entry = heap.get(child).ok_or(MergeError::MissingCurrent)?;
+        // A missing right child is normal for the last parent in an even
+        // length heap. Checked addition also covers the usize boundary.
+        let right_entry = child
+            .checked_add(1)
+            .and_then(|right| heap.get(right).map(|entry| (right, entry)));
+        if let Some((right, right_entry)) = right_entry {
+            let ordering = compare(right_entry, left_entry)?;
             if ordering.is_lt() {
                 child = right;
             }
         }
-        let ordering = compare(&heap[child], &heap[parent])?;
+        let child_entry = heap.get(child).ok_or(MergeError::MissingCurrent)?;
+        let parent_entry = heap.get(parent).ok_or(MergeError::MissingCurrent)?;
+        let ordering = compare(child_entry, parent_entry)?;
         if !ordering.is_lt() {
             break;
         }
+        // Both indices were validated above and are distinct.
         heap.swap(parent, child);
         parent = child;
     }
@@ -847,7 +885,7 @@ struct Execution<M, R, K> {
 }
 
 impl<M: MergeContext> Execution<M, M::Cursor, M::Key> {
-    fn new(context: M, runs: Vec<SortedRun>) -> Self {
+    const fn new(context: M, runs: Vec<SortedRun>) -> Self {
         Self {
             context,
             phase: MergePhase::Pending(runs),
@@ -905,7 +943,11 @@ impl<M: MergeContext> Execution<M, M::Cursor, M::Key> {
     {
         let delivered: Result<_, SortedItemsError<_, Infallible>> =
             self.next_with(|state, winner| {
-                let extracted = state.readers[winner.source]
+                let reader = state
+                    .readers
+                    .get_mut(winner.source)
+                    .ok_or(SortedItemsError::Source(MergeError::MissingCurrent))?;
+                let extracted = reader
                     .take_owned()
                     .map_err(MergeError::Codec)
                     .map_err(SortedItemsError::Source)?;
@@ -1027,6 +1069,63 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn buffer_error_preserves_display_and_source() {
+        let error: MergeError<std::io::Error> = BufferError::CapacityOverflow.into();
+        assert_eq!(
+            error.to_string(),
+            "run buffer error: buffer capacity overflow"
+        );
+        let source = std::error::Error::source(&error).expect("buffer source");
+        assert_eq!(source.to_string(), "buffer capacity overflow");
+        assert!(matches!(
+            error,
+            MergeError::Buffer(BufferError::CapacityOverflow)
+        ));
+    }
+
+    #[test]
+    fn heap_orders_entries_with_odd_and_even_lengths() {
+        let mut heap = Vec::new();
+        for value in [4, 1, 3, 1, 2, 5] {
+            heap_push_by(&mut heap, value, |left, right| {
+                Ok::<_, MergeError<std::io::Error>>(left.cmp(right))
+            })
+            .expect("push");
+        }
+        let mut actual = Vec::new();
+        while let Some(value) = heap_pop_by(&mut heap, |left, right| {
+            Ok::<_, MergeError<std::io::Error>>(left.cmp(right))
+        })
+        .expect("pop")
+        {
+            actual.push(value);
+        }
+        assert_eq!(actual, [1, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn heap_preserves_comparison_error() {
+        let mut heap = vec![1];
+        let result = heap_push_by(&mut heap, 2, |_, _| {
+            Err(MergeError::Codec(std::io::Error::other("comparison fault")))
+        });
+        assert!(matches!(
+            result,
+            Err(MergeError::Codec(error)) if error.to_string() == "comparison fault"
+        ));
+        let mut heap = vec![1, 2, 3];
+        let result = heap_pop_by(&mut heap, |_, _| {
+            Err(MergeError::Codec(std::io::Error::other(
+                "pop comparison fault",
+            )))
+        });
+        assert!(matches!(
+            result,
+            Err(MergeError::Codec(error)) if error.to_string() == "pop comparison fault"
+        ));
+    }
+
     #[derive(Clone, Copy)]
     struct U64Codec;
 
@@ -1092,12 +1191,8 @@ mod tests {
         fn with_current<F>(
             &mut self,
             f: impl FnOnce(&Self::Record) -> F,
-        ) -> Result<F, Self::Error> {
-            let record = self
-                .current
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-            Ok(f(record))
+        ) -> Result<Option<F>, Self::Error> {
+            Ok(self.current.as_ref().map(f))
         }
     }
 
@@ -1153,7 +1248,11 @@ mod tests {
     impl FaultState {
         fn check(&self, operation: FaultOperation) -> std::io::Result<()> {
             if operation == self.operation {
-                let calls = self.calls.get() + 1;
+                let calls = self
+                    .calls
+                    .get()
+                    .checked_add(1)
+                    .expect("fault call count fits");
                 self.calls.set(calls);
                 if calls == self.ordinal {
                     return Err(std::io::Error::other("selected cursor fault"));
@@ -1173,7 +1272,13 @@ mod tests {
 
     impl<R: Read> Drop for FaultReader<'_, R> {
         fn drop(&mut self) {
-            self.state.live.set(self.state.live.get() - 1);
+            let live = self
+                .state
+                .live
+                .get()
+                .checked_sub(1)
+                .expect("live reader exists");
+            self.state.live.set(live);
         }
     }
 
@@ -1186,7 +1291,7 @@ mod tests {
             self.inner.advance()
         }
 
-        fn with_current<T>(&mut self, f: impl FnOnce(&u64) -> T) -> Result<T, Self::Error> {
+        fn with_current<T>(&mut self, f: impl FnOnce(&u64) -> T) -> Result<Option<T>, Self::Error> {
             self.state.check(FaultOperation::Current)?;
             self.inner.with_current(f)
         }
@@ -1207,7 +1312,12 @@ mod tests {
 
         fn cursor<R: Read>(&self, source: R) -> Result<Self::Cursor<R>, Self::Error> {
             self.0.check(FaultOperation::Open)?;
-            let live = self.0.live.get() + 1;
+            let live = self
+                .0
+                .live
+                .get()
+                .checked_add(1)
+                .expect("live reader count fits");
             self.0.live.set(live);
             self.0.peak.set(self.0.peak.get().max(live));
             Ok(FaultReader {
@@ -1259,7 +1369,13 @@ mod tests {
 
     impl<R: Read> Drop for FaultKeyedReader<'_, R> {
         fn drop(&mut self) {
-            self.state.live.set(self.state.live.get() - 1);
+            let live = self
+                .state
+                .live
+                .get()
+                .checked_sub(1)
+                .expect("live reader exists");
+            self.state.live.set(live);
         }
     }
 
@@ -1271,7 +1387,7 @@ mod tests {
             self.inner.advance()
         }
 
-        fn with_current<T>(&mut self, f: impl FnOnce(&u64) -> T) -> Result<T, Self::Error> {
+        fn with_current<T>(&mut self, f: impl FnOnce(&u64) -> T) -> Result<Option<T>, Self::Error> {
             self.inner.with_current(f)
         }
     }
@@ -1285,7 +1401,7 @@ mod tests {
     }
 
     impl<R: Read> KeyedCodecCursor<u8> for FaultKeyedReader<'_, R> {
-        fn current_key(&self) -> Result<u8, Self::Error> {
+        fn current_key(&self) -> Result<Option<u8>, Self::Error> {
             self.state.check(FaultOperation::Key)?;
             self.inner.current_key()
         }
@@ -1296,7 +1412,12 @@ mod tests {
         type KeyedCursor<R: Read> = FaultKeyedReader<'a, R>;
 
         fn keyed_cursor<R: Read>(&self, source: R) -> Result<Self::KeyedCursor<R>, Self::Error> {
-            let live = self.0.live.get() + 1;
+            let live = self
+                .0
+                .live
+                .get()
+                .checked_add(1)
+                .expect("live reader count fits");
             self.0.live.set(live);
             self.0.peak.set(self.0.peak.get().max(live));
             Ok(FaultKeyedReader {
@@ -1364,12 +1485,8 @@ mod tests {
         fn with_current<F>(
             &mut self,
             f: impl FnOnce(&Self::Record) -> F,
-        ) -> Result<F, Self::Error> {
-            let record = self
-                .current
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-            Ok(f(record))
+        ) -> Result<Option<F>, Self::Error> {
+            Ok(self.current.as_ref().map(f))
         }
     }
 
@@ -1462,12 +1579,8 @@ mod tests {
         fn with_current<T>(
             &mut self,
             f: impl FnOnce(&Self::Record) -> T,
-        ) -> Result<T, Self::Error> {
-            let record = self
-                .current
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-            Ok(f(record))
+        ) -> Result<Option<T>, Self::Error> {
+            Ok(self.current.as_ref().map(f))
         }
     }
 
@@ -1480,9 +1593,8 @@ mod tests {
     }
 
     impl<R: Read> KeyedCodecCursor<u8> for U64OnlyKeyedReader<R> {
-        fn current_key(&self) -> Result<u8, Self::Error> {
-            self.current_key
-                .ok_or_else(|| std::io::Error::other("current_key called before advance"))
+        fn current_key(&self) -> Result<Option<u8>, Self::Error> {
+            Ok(self.current_key)
         }
     }
 
@@ -1534,6 +1646,63 @@ mod tests {
 
     fn default_merger() -> RunMerger<U64Codec, Natural> {
         RunMerger::new(U64Codec, Natural, MergeConfig::default())
+    }
+
+    #[test]
+    fn missing_selected_record_is_source_not_sink() {
+        let reader = U64Reader {
+            inner: std::io::empty(),
+            current: None,
+        };
+        let mut selection = Selection {
+            readers: vec![reader],
+            heap: Vec::<HeapEntry<()>>::new(),
+        };
+        let winner = HeapEntry { source: 0, key: () };
+        let result =
+            selection.with_record(&winner, |_| -> Result<(), &'static str> { Err("sink") });
+        assert!(matches!(
+            result,
+            Err(SortedItemsError::Source(MergeError::MissingCurrent))
+        ));
+        selection.readers[0].current = Some(1);
+        let result =
+            selection.with_record(&winner, |_| -> Result<(), &'static str> { Err("sink") });
+        assert!(matches!(result, Err(SortedItemsError::Sink("sink"))));
+    }
+
+    #[test]
+    fn missing_compared_record_and_key_are_not_codec_errors() {
+        let mut readers = vec![
+            U64Reader {
+                inner: std::io::empty(),
+                current: Some(1),
+            },
+            U64Reader {
+                inner: std::io::empty(),
+                current: None,
+            },
+        ];
+        assert!(matches!(
+            compare_records(&mut readers, 0, 1, &Natural),
+            Err(MergeError::MissingCurrent)
+        ));
+        let context = KeyedContext {
+            codec: U64KeyedCodec,
+            config: MergeConfig::default(),
+            primary: Natural,
+            secondary: Natural,
+            mode: std::marker::PhantomData,
+        };
+        let reader = U64OnlyKeyedReader {
+            inner: std::io::BufReader::new(tempfile::tempfile().expect("open")),
+            current_key: None,
+            current: None,
+        };
+        assert!(matches!(
+            context.current_key(&reader),
+            Err(MergeError::MissingCurrent)
+        ));
     }
 
     #[test]
@@ -1601,13 +1770,9 @@ mod tests {
     #[test]
     fn merge_empty_run_list() {
         let merger = default_merger();
-        let results: Vec<u64> = merger
-            .merge(vec![])
-            .expect("merge zero runs")
-            .map(|r| r.expect("read"))
-            .collect();
+        let mut results = merger.merge(vec![]).expect("merge zero runs");
 
-        assert!(results.is_empty());
+        assert!(results.next().is_none());
     }
 
     #[test]
@@ -1617,13 +1782,9 @@ mod tests {
             .spill_sorted(std::iter::empty::<u64>())
             .expect("spill empty");
 
-        let results: Vec<u64> = merger
-            .merge(vec![run])
-            .expect("merge")
-            .map(|r| r.expect("read"))
-            .collect();
+        let mut results = merger.merge(vec![run]).expect("merge");
 
-        assert!(results.is_empty());
+        assert!(results.next().is_none());
     }
 
     #[test]
@@ -1689,9 +1850,11 @@ mod tests {
 
         let runs: Vec<SortedRun> = (0..10)
             .map(|i: u64| {
-                let start = i * 3;
+                let start = i.checked_mul(3).expect("test value fits");
+                let second = start.checked_add(1).expect("test value fits");
+                let third = start.checked_add(2).expect("test value fits");
                 merger
-                    .spill_sorted(vec![start, start + 1, start + 2])
+                    .spill_sorted(vec![start, second, third])
                     .expect("spill")
             })
             .collect();
@@ -1873,7 +2036,10 @@ mod tests {
                 Ok(advanced)
             }
 
-            fn with_current<T>(&mut self, f: impl FnOnce(&u64) -> T) -> Result<T, Self::Error> {
+            fn with_current<T>(
+                &mut self,
+                f: impl FnOnce(&u64) -> T,
+            ) -> Result<Option<T>, Self::Error> {
                 self.0.with_current(f)
             }
         }
@@ -1887,7 +2053,7 @@ mod tests {
         }
 
         impl<R: Read> KeyedCodecCursor<u8> for RoundedScoreReader<R> {
-            fn current_key(&self) -> Result<u8, Self::Error> {
+            fn current_key(&self) -> Result<Option<u8>, Self::Error> {
                 self.0.current_key()
             }
         }
@@ -1917,7 +2083,7 @@ mod tests {
 
         impl DeriveKey<u64> for RoundedScoreCodec {
             fn derive_key(&self, item: &u64) -> u8 {
-                (item & 255) as u8
+                u8::try_from(item & 255).expect("masked score fits in u8")
             }
         }
 
@@ -1939,14 +2105,18 @@ mod tests {
                     break;
                 }
 
-                let key = cursor.current_key().unwrap_or_else(|error| {
-                    panic!("{context}: read stored key for record {index}: {error}")
-                });
+                let key = cursor
+                    .current_key()
+                    .unwrap_or_else(|error| {
+                        panic!("{context}: read stored key for record {index}: {error}")
+                    })
+                    .expect("positioned key");
                 let record = cursor
                     .with_current(|record| *record)
                     .unwrap_or_else(|error| {
                         panic!("{context}: read record data at index {index}: {error}")
-                    });
+                    })
+                    .expect("positioned record");
                 entries.push((record, key));
             }
 
@@ -1956,7 +2126,7 @@ mod tests {
         fn independently_rounded_record(record: u64) -> u64 {
             let identity = record >> 8;
             let original_score = record & 255;
-            let rounded_score = original_score / 4 * 4;
+            let rounded_score = original_score & !3;
 
             (identity << 8) | rounded_score
         }
@@ -1970,7 +2140,7 @@ mod tests {
             let original_scores: Vec<u8> = {
                 let mut scores = original
                     .iter()
-                    .map(|record| (record & 255) as u8)
+                    .map(|record| u8::try_from(record & 255).expect("masked score fits in u8"))
                     .collect::<Vec<_>>();
                 scores.sort_unstable();
                 scores
@@ -1980,11 +2150,11 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, record)| {
-                    let identity = (record >> 8) as usize;
+                    let identity = usize::try_from(record >> 8).expect("identity fits in usize");
                     let original_record = original.get(identity).unwrap_or_else(|| {
                         panic!("read final record {index}: unknown identity {identity}: fan-in={fan_in}, initial runs={count}")
                     });
-                    (original_record & 255) as u8
+                    u8::try_from(original_record & 255).expect("masked score fits in u8")
                 })
                 .collect();
 
@@ -2023,12 +2193,18 @@ mod tests {
                 batch.sort_unstable();
 
                 let first_identity = next_identity;
-                next_identity += batch.len() as u64;
+                let batch_len = u64::try_from(batch.len()).expect("batch length fits in u64");
+                next_identity = next_identity
+                    .checked_add(batch_len)
+                    .expect("identity fits in u64");
                 let records = batch
                     .into_iter()
                     .enumerate()
                     .map(|(index, score)| {
-                        let identity = first_identity + index as u64;
+                        let offset = u64::try_from(index).expect("index fits in u64");
+                        let identity = first_identity
+                            .checked_add(offset)
+                            .expect("identity fits in u64");
                         (identity << 8) | u64::from(score)
                     })
                     .collect();
@@ -2045,7 +2221,7 @@ mod tests {
             label: &str,
         ) {
             for (record_index, &(record, key)) in actual.iter().enumerate() {
-                let identity = (record >> 8) as usize;
+                let identity = usize::try_from(record >> 8).expect("identity fits in usize");
                 let original_record = original.get(identity).unwrap_or_else(|| {
                     panic!("{label}: unknown identity at record {record_index}: {identity}")
                 });
@@ -2077,7 +2253,10 @@ mod tests {
         }
 
         fn assert_original_keys_through_two_passes(fan_in: usize, scores: Vec<Vec<u8>>) {
-            let count = fan_in * fan_in + 1;
+            let count = fan_in
+                .checked_mul(fan_in)
+                .and_then(|n| n.checked_add(1))
+                .expect("run count fits");
             let config = merge_config(fan_in, count);
             let merger = RunMerger::new(RoundedScoreCodec, ScoreOnly, config.clone());
             let batches = scored_input_runs(scores);
@@ -2108,11 +2287,12 @@ mod tests {
             let mut writes = 0;
             let reduced = reduce_runs(runs, fan_in, |group| {
                 // f²+1 inputs produce f+1 writes in pass one, then two in pass two.
-                let pass = if writes < fan_in + 1 { 1 } else { 2 };
+                let first_pass_writes = fan_in.checked_add(1).expect("pass count fits");
+                let pass = if writes < first_pass_writes { 1 } else { 2 };
                 let run_index = if pass == 1 {
                     writes
                 } else {
-                    writes - fan_in - 1
+                    writes.checked_sub(first_pass_writes).expect("second pass follows first")
                 };
                 let label = format!(
                     "intermediate pass {pass}, run {run_index}: fan-in={fan_in}, initial runs={count}"
@@ -2136,7 +2316,7 @@ mod tests {
                 let actual = inspect_scored_run(&run, &output_label);
                 assert_intermediate_scored_run(&original, expected, actual, &label);
 
-                writes += 1;
+                writes = writes.checked_add(1).expect("write count fits");
                 Ok(run)
             })
             .unwrap_or_else(|error: MergeError<std::io::Error>| {
@@ -2145,7 +2325,7 @@ mod tests {
 
             assert_eq!(
                 writes,
-                fan_in + 3,
+                fan_in.checked_add(3).expect("write count fits"),
                 "two intermediate passes: fan-in={fan_in}, initial runs={count}"
             );
             assert_eq!(
@@ -2172,8 +2352,11 @@ mod tests {
 
         #[test]
         fn original_keys_survive_two_passes_for_fan_in_two_three_and_four() {
-            for fan_in in 2..=4 {
-                let count = fan_in * fan_in + 1;
+            for fan_in in 2_usize..=4 {
+                let count = fan_in
+                    .checked_mul(fan_in)
+                    .and_then(|n| n.checked_add(1))
+                    .expect("run count fits");
                 let scores = vec![vec![0, 3, 4, 7]; count];
                 assert_original_keys_through_two_passes(fan_in, scores);
             }
@@ -2190,11 +2373,18 @@ mod tests {
 
         fn initial_run_count(fan_in: usize, scenario: InitialRunCount) -> usize {
             match scenario {
-                InitialRunCount::OneBelowFanIn => fan_in - 1,
+                InitialRunCount::OneBelowFanIn => {
+                    fan_in.checked_sub(1).expect("fan-in is positive")
+                }
                 InitialRunCount::EqualToFanIn => fan_in,
-                InitialRunCount::OneAboveFanIn => fan_in + 1,
-                InitialRunCount::EqualToFanInSquared => fan_in * fan_in,
-                InitialRunCount::OneAboveFanInSquared => fan_in * fan_in + 1,
+                InitialRunCount::OneAboveFanIn => fan_in.checked_add(1).expect("run count fits"),
+                InitialRunCount::EqualToFanInSquared => {
+                    fan_in.checked_mul(fan_in).expect("run count fits")
+                }
+                InitialRunCount::OneAboveFanInSquared => fan_in
+                    .checked_mul(fan_in)
+                    .and_then(|n| n.checked_add(1))
+                    .expect("run count fits"),
             }
         }
 
@@ -2330,7 +2520,8 @@ mod tests {
                         .unwrap_or_else(|error| panic!("check empty input runs: fan-in={fan_in}, initial runs={count}: {error}"));
                 }
 
-                let mut mixed = vec![vec![]; fan_in * fan_in + 1];
+                let count = initial_run_count(fan_in, InitialRunCount::OneAboveFanInSquared);
+                let mut mixed = vec![vec![]; count];
                 mixed[fan_in] = vec![0, 1, 1, u64::MAX];
                 let count = mixed.len();
                 assert_merge_preserves_sorted_input_values(fan_in, &mixed)
@@ -2434,7 +2625,7 @@ mod tests {
                 let merger = RunMerger::new(FaultCodec(&state), Natural, config);
                 let mut runs = Vec::new();
                 for run in 0..3_u64 {
-                    let values = [run, run + 3, run + 6, run + 9];
+                    let values = [run, run.checked_add(3).expect("value fits"), run.checked_add(6).expect("value fits"), run.checked_add(9).expect("value fits")];
                     let spilled = merger.spill_sorted_with_keys(values).unwrap_or_else(|error| {
                         panic!("spill keyed initial run {run}: key ordinal={ordinal}: {error:?}")
                     });
@@ -2462,7 +2653,8 @@ mod tests {
                 // Three initial keys seed the nonempty runs; subsequent keys
                 // are fetched only after the preceding winner was delivered.
                 let count = ordinal.saturating_sub(3);
-                let expected: Vec<u64> = (0..count as u64).collect();
+                let count = u64::try_from(count).expect("count fits in u64");
+                let expected: Vec<u64> = (0..count).collect();
                 prop_assert_eq!(&delivered, &expected, "final keyed prefix: key ordinal={}", ordinal);
                 prop_assert!(output.next().is_none(), "terminal keyed output: key ordinal={}", ordinal);
                 drop(output);
@@ -2490,7 +2682,7 @@ mod tests {
                 let merger = RunMerger::new(FaultCodec(&state), Natural, config);
                 let mut runs = Vec::new();
                 for run in 0..3_u64 {
-                    let values = [run, run + 3, run + 6, run + 9];
+                    let values = [run, run.checked_add(3).expect("value fits"), run.checked_add(6).expect("value fits"), run.checked_add(9).expect("value fits")];
                     let spilled = merger.spill_sorted(values).unwrap_or_else(|error| {
                         panic!("spill visitor input run {run}: callback ordinal={ordinal}: {error:?}")
                     });
@@ -2512,7 +2704,8 @@ mod tests {
 
                 prop_assert!(matches!(result, Err(SortedItemsError::Sink("visitor stopped"))), "visitor error: ordinal={}, result={:?}", ordinal, result);
                 prop_assert_eq!(advances_at_error, Some(state.calls.get()), "no cursor advance after visitor error: ordinal={}", ordinal);
-                let expected: Vec<u64> = (0..ordinal as u64).collect();
+                let ordinal_u64 = u64::try_from(ordinal).expect("ordinal fits in u64");
+                let expected: Vec<u64> = (0..ordinal_u64).collect();
                 prop_assert_eq!(visited, expected, "callbacks including failing visit: ordinal={}", ordinal);
                 prop_assert_eq!(state.live.get(), 0, "readers retired after visitor error: ordinal={}", ordinal);
                 let remaining = std::fs::read_dir(directory.path()).expect("inspect visitor fault directory").count();
@@ -2596,7 +2789,7 @@ mod tests {
                 let merger = RunMerger::new(FaultCodec(&state), Natural, config);
                 let mut runs = Vec::new();
                 for run in 0..3_u64 {
-                    let values = [run, run + 3, run + 6, run + 9];
+                    let values = [run, run.checked_add(3).expect("value fits"), run.checked_add(6).expect("value fits"), run.checked_add(9).expect("value fits")];
                     let spilled = merger.spill_sorted(values).unwrap_or_else(|error| {
                         panic!("spill initial run {run}: operation={operation:?}, ordinal={ordinal}: {error:?}")
                     });
@@ -2625,12 +2818,13 @@ mod tests {
                 // delivers one winner; each later advance refills that winner.
                 let count = match operation {
                     FaultOperation::Open => 0,
-                    FaultOperation::Take => ordinal - 1,
+                    FaultOperation::Take => ordinal.checked_sub(1).expect("ordinal is positive"),
                     FaultOperation::Advance => ordinal.saturating_sub(3),
                     FaultOperation::Current => delivered.len(),
-                    _ => unreachable!("only generated cursor operations are selected"),
+                    _ => return Err(proptest::test_runner::TestCaseError::fail("only generated cursor operations are selected")),
                 };
-                let expected: Vec<u64> = (0..count as u64).collect();
+                let count = u64::try_from(count).expect("count fits in u64");
+                let expected: Vec<u64> = (0..count).collect();
                 prop_assert_eq!(&delivered, &expected, "lawful final prefix: operation={:?}, ordinal={}", operation, ordinal);
                 prop_assert!(output.next().is_none(), "terminal owned output: operation={operation:?}, ordinal={ordinal}");
                 drop(output);
@@ -2646,7 +2840,7 @@ mod tests {
                 fan_in in 2usize..=4,
                 early_drop in any::<bool>(),
             ) {
-                let count = fan_in * fan_in + 1;
+                let count = fan_in.checked_mul(fan_in).and_then(|n| n.checked_add(1)).expect("run count fits");
                 let directory = tempfile::tempdir().expect("create isolated directory for multipass merge");
                 let state = FaultState {
                     operation: FaultOperation::Open,
@@ -2663,7 +2857,8 @@ mod tests {
                 let merger = RunMerger::new(FaultCodec(&state), Natural, config);
                 let mut runs = Vec::new();
                 for index in 0..count {
-                    let run = merger.spill_sorted([index as u64]).unwrap_or_else(|error| {
+                    let value = u64::try_from(index).expect("index fits in u64");
+                    let run = merger.spill_sorted([value]).unwrap_or_else(|error| {
                         panic!("spill initial run {index}: fan-in={fan_in}, initial runs={count}: {error:?}")
                     });
                     runs.push(run);
@@ -2687,7 +2882,8 @@ mod tests {
                 }
                 drop(output);
 
-                let expected: Vec<u64> = (0..limit as u64).collect();
+                let limit = u64::try_from(limit).expect("limit fits in u64");
+                let expected: Vec<u64> = (0..limit).collect();
                 prop_assert_eq!(delivered, expected, "final prefix: fan-in={}, initial runs={}, early drop={}", fan_in, count, early_drop);
                 prop_assert_eq!(state.live.get(), 0, "readers retired: fan-in={}, initial runs={}, early drop={}", fan_in, count, early_drop);
                 prop_assert!(state.peak.get() <= fan_in, "reader fan-in: fan-in={}, initial runs={}, peak={}", fan_in, count, state.peak.get());
@@ -2698,7 +2894,7 @@ mod tests {
             #[test]
             fn original_keys_stay_with_records_through_two_intermediate_passes(
                 (fan_in, scores) in (2usize..=4).prop_flat_map(|fan_in| {
-                    let run_count = fan_in * fan_in + 1;
+                    let run_count = fan_in.checked_mul(fan_in).and_then(|n| n.checked_add(1)).expect("run count fits");
                     let run = proptest::collection::vec(0u8..64, 0..4);
                     proptest::collection::vec(run, run_count)
                         .prop_map(move |scores| (fan_in, scores))

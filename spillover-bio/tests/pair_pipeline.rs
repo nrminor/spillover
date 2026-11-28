@@ -1,3 +1,5 @@
+//! Exercise paired-read sorting pipelines and error handling.
+
 use std::{cmp::Ordering, convert::Infallible, error::Error, num::NonZeroUsize};
 
 use spillover::{
@@ -77,7 +79,9 @@ fn verify_output<O: Compare<ReadPair<SeqRecord>>>(
     output_fields.sort_unstable();
     assert_eq!(original_fields, output_fields);
     for adjacent in output.windows(2) {
-        assert_ne!(order.compare(&adjacent[0], &adjacent[1]), Ordering::Greater);
+        if let [left, right] = adjacent {
+            assert_ne!(order.compare(left, right), Ordering::Greater);
+        }
     }
 }
 
@@ -86,8 +90,18 @@ struct PairTotalLength;
 
 impl<R: SeqRecordParts> Compare<ReadPair<R>> for PairTotalLength {
     fn compare(&self, left: &ReadPair<R>, right: &ReadPair<R>) -> Ordering {
-        let left_length = left.r1().sequence().len() + left.r2().sequence().len();
-        let right_length = right.r1().sequence().len() + right.r2().sequence().len();
+        let (left_low, left_carry) = left
+            .r1()
+            .sequence()
+            .len()
+            .overflowing_add(left.r2().sequence().len());
+        let (right_low, right_carry) = right
+            .r1()
+            .sequence()
+            .len()
+            .overflowing_add(right.r2().sequence().len());
+        let left_length = (left_carry, left_low);
+        let right_length = (right_carry, right_low);
         left_length.cmp(&right_length)
     }
 }
@@ -205,7 +219,7 @@ fn pair_with_name_lengths(r1_length: usize, r2_length: usize) -> ReadPair<SeqRec
 }
 
 #[test]
-fn measured_pair_admission_counts_both_asymmetric_mate_heaps() -> TestResult {
+fn measured_pair_admission_counts_both_asymmetric_mate_heaps() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert!(manifest.is_file());
     let mut merge_config = MergeConfig::default();
@@ -223,10 +237,10 @@ fn measured_pair_admission_counts_both_asymmetric_mate_heaps() -> TestResult {
                     .merge_config(merge_config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                sorter.push(pair_with_name_lengths(r1_length, r2_length))?;
+                sorter.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit first pair");
                 let result = sorter.push(pair_with_name_lengths(r1_length, r2_length));
                 assert!(
-                    matches!(result, Err(MergeError::Io(_))),
+                    matches!(result, Err(spillover::sorter::PushError::Run(MergeError::Io(_)))),
                     "two asymmetric pairs must trigger a spill: R1={r1_length}, R2={r2_length}, result={result:?}"
                 );
             }
@@ -236,19 +250,18 @@ fn measured_pair_admission_counts_both_asymmetric_mate_heaps() -> TestResult {
                     .merge_config(merge_config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                control.push(pair_with_name_lengths(r1_length, r2_length))?;
-                control.push(pair_with_name_lengths(r1_length, r2_length))?;
+                control.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit first control");
+                control.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit second control");
             }
         }};
     }
 
     check_admission!(Builder::new().sort_by_illumina_pairs());
     check_admission!(Builder::new().sort_by_pair_sequence_exact());
-    Ok(())
 }
 
 #[test]
-fn measured_pairs_allow_one_oversized_item_and_spill_it() -> TestResult {
+fn measured_pairs_allow_one_oversized_item_and_spill_it() {
     let input = pair_with_name_lengths(1, 2 * 1024 * 1024);
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert!(manifest.is_file());
@@ -265,7 +278,10 @@ fn measured_pairs_allow_one_oversized_item_and_spill_it() -> TestResult {
                 .build();
             let result = failing.push(input.clone());
             assert!(
-                matches!(result, Err(MergeError::Io(_))),
+                matches!(
+                    result,
+                    Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+                ),
                 "oversized first pair must attempt a spill, got {result:?}"
             );
 
@@ -276,10 +292,10 @@ fn measured_pairs_allow_one_oversized_item_and_spill_it() -> TestResult {
                 .merge_config(valid_config)
                 .measured_budget(1024 * 1024)
                 .build();
-            sorter.push(input.clone())?;
-            let output = sorter.finish()?;
+            sorter.push(input.clone()).expect("admit oversized pair");
+            let output = sorter.finish().expect("finish sorter");
             let collected: Result<Vec<_>, _> = output.collect();
-            let collected = collected?;
+            let collected = collected.expect("collect sorted pairs");
             verify_output(std::slice::from_ref(&input), &collected, &$order);
         }};
     }
@@ -289,7 +305,6 @@ fn measured_pairs_allow_one_oversized_item_and_spill_it() -> TestResult {
         Builder::new().sort_by_pair_sequence_exact(),
         PAIR_SEQUENCE_EXACT_ORDER
     );
-    Ok(())
 }
 
 struct ExactEncodedLength;

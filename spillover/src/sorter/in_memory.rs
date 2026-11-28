@@ -15,14 +15,14 @@
 //! assert_eq!(values, [1, 2, 3]);
 //!
 //! let mut sorter = Builder::new().sort_by(Natural).build_from(values);
-//! sorter.push(0);
+//! sorter.push(0).unwrap();
 //! let result = sorter.finish().collect::<Result<Vec<_>, _>>().unwrap();
 //! assert_eq!(result, [0, 1, 2, 3]);
 //! ```
 
 use std::convert::Infallible;
 
-use super::{ChunkBuffer, Sorted, VisitSortedItems};
+use super::{BufferError, ChunkBuffer, Sorted, StageInput, VisitSortedItems};
 use crate::{
     SortedItemsError,
     chunk::{ChunkSorter, Sequential},
@@ -40,7 +40,7 @@ pub struct Builder<O = (), D = NoDedup, CS = Sequential> {
 impl Builder {
     /// Start without an order or deduplication, using [`Sequential`].
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             order: (),
             dedup: None,
@@ -108,7 +108,7 @@ impl<O, D, CS> Builder<O, D, CS> {
 
     /// Start an empty owned batch. The item type is inferred from pushes.
     #[must_use]
-    pub fn build<R>(self) -> Sorter<Vec<R>, O, D, CS>
+    pub const fn build<R>(self) -> Sorter<Vec<R>, O, D, CS>
     where
         O: Compare<R>,
         CS: ChunkSorter<R, O>,
@@ -120,7 +120,7 @@ impl<O, D, CS> Builder<O, D, CS> {
     /// Transfer an existing vector and its spare capacity into a batch.
     /// Further items can be pushed before finishing.
     #[must_use]
-    pub fn build_from<R>(self, records: Vec<R>) -> Sorter<Vec<R>, O, D, CS>
+    pub const fn build_from<R>(self, records: Vec<R>) -> Sorter<Vec<R>, O, D, CS>
     where
         O: Compare<R>,
         CS: ChunkSorter<R, O>,
@@ -139,7 +139,7 @@ impl<O, D, CS> Builder<O, D, CS> {
     /// values; all such uses must end before it can be reused.
     ///
     /// Custom storage implements [`ChunkBuffer`] for its mutable borrow and
-    /// [`Extend`] for inputs accepted by [`Sorter::push`]. Its item container
+    /// [`StageInput`] for inputs accepted by [`Sorter::push`]. Its item container
     /// must support both mutable slice access and ordered iteration, with
     /// iteration preserving the slice order established by the sort.
     ///
@@ -222,8 +222,11 @@ pub struct Sorter<B, O, D, CS> {
 
 impl<R, O, D, CS> Sorter<Vec<R>, O, D, CS> {
     /// Move an input into the batch.
-    pub fn push(&mut self, record: R) {
-        self.storage.push(record);
+    ///
+    /// # Errors
+    /// Returns a storage error if the input cannot be reserved; no item is added.
+    pub fn push(&mut self, record: R) -> Result<(), BufferError> {
+        StageInput::insert(&mut self.storage, record, |_, ()| Ok(()))
     }
 
     /// Sort the batch; deduplication is performed lazily during traversal.
@@ -241,12 +244,16 @@ impl<R, O, D, CS> Sorter<Vec<R>, O, D, CS> {
 }
 
 impl<'a, B, O, D, CS> Sorter<&'a mut B, O, D, CS> {
-    /// Insert one input via the storage's [`Extend`] implementation.
-    pub fn push<I>(&mut self, record: I)
+    /// Insert one input via the storage's [`StageInput`] implementation.
+    ///
+    /// # Errors
+    /// Returns the storage error if admission fails. Capacity may be retained,
+    /// but the input is not logically inserted.
+    pub fn push<I>(&mut self, record: I) -> Result<(), B::Error>
     where
-        B: Extend<I>,
+        B: StageInput<I>,
     {
-        self.storage.extend([record]);
+        self.storage.insert(record, |_, _| Ok(()))
     }
 
     /// Sort the storage's item container and return its native values.
@@ -282,7 +289,7 @@ pub struct BufferedSource<I> {
     remaining: I,
 }
 
-fn output<I, D>(remaining: I, algorithm: Option<D>) -> Output<I, D> {
+const fn output<I, D>(remaining: I, algorithm: Option<D>) -> Output<I, D> {
     let source = BufferedSource { remaining };
     let deduplicated = Deduplicated::new(source, algorithm);
     Sorted::new(deduplicated)

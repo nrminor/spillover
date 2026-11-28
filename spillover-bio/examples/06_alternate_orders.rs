@@ -1,3 +1,5 @@
+//! Sort sequencing records using alternate orderings.
+
 use spillover_bio::{
     Builder, DryIceCodec, SeqRecord,
     sort::{ILLUMINA_ORDER, Reverse},

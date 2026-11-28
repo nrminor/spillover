@@ -1,10 +1,12 @@
+//! Exercise in-memory sorting and deduplication APIs.
+
 use std::convert::Infallible;
 
 use spillover::{
     SortedItemsError,
     compare::Natural,
     dedup::AdjacentDedup,
-    sorter::{ChunkBuffer, in_memory::Builder},
+    sorter::{BufferError, ChunkBuffer, StageInput, in_memory::Builder},
 };
 
 #[derive(Default)]
@@ -23,9 +25,19 @@ impl<'a> ChunkBuffer for &'a mut Arena {
     }
 }
 
-impl Extend<String> for Arena {
-    fn extend<I: IntoIterator<Item = String>>(&mut self, iter: I) {
-        self.0.extend(iter);
+impl StageInput<String> for Arena {
+    type Error = BufferError;
+    type Projection = ();
+
+    fn insert<E, F, Output>(&mut self, input: String, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, ()) -> Result<Output, E>,
+    {
+        let output = before(self, ())?;
+        self.0.try_reserve(1).map_err(BufferError::Reserve)?;
+        self.0.push(input);
+        Ok(output)
     }
 }
 
@@ -54,7 +66,7 @@ fn owned_batches_move_values_and_support_borrowed_inputs() {
     let pointer = owned.as_ptr();
     let input = vec![owned];
     let mut sorter = Builder::new().sort_by(Natural).build_from(input);
-    sorter.push(String::from("a"));
+    sorter.push(String::from("a")).expect("admit a");
     let result = sorter
         .finish()
         .collect::<Result<Vec<_>, Infallible>>()
@@ -64,7 +76,7 @@ fn owned_batches_move_values_and_support_borrowed_inputs() {
 
     let text = String::from("borrowed");
     let mut sorter = Builder::new().sort_by(Natural).build();
-    sorter.push(text.as_str());
+    sorter.push(text.as_str()).expect("admit borrowed");
     assert_eq!(sorter.finish().next(), Some(Ok("borrowed")));
 }
 
@@ -104,8 +116,8 @@ fn arena_reuses_capacity_and_clears_previous_contents() {
     arena.0.reserve(20);
     let capacity = arena.0.capacity();
     let mut sorter = Builder::new().sort_by(Natural).build_in(&mut arena);
-    sorter.push(String::from("b"));
-    sorter.push(String::from("a"));
+    sorter.push(String::from("b")).expect("admit b");
+    sorter.push(String::from("a")).expect("admit a");
     let values = sorter
         .finish()
         .collect::<Result<Vec<_>, Infallible>>()
@@ -121,10 +133,10 @@ fn arena_reuses_capacity_and_clears_previous_contents() {
 fn arena_early_drop_allows_reuse() {
     let mut arena = Arena::default();
     let mut sorter = Builder::new().sort_by(Natural).build_in(&mut arena);
-    sorter.push(String::from("old"));
+    sorter.push(String::from("old")).expect("admit old");
     drop(sorter.finish());
     let mut sorter = Builder::new().sort_by(Natural).build_in(&mut arena);
-    sorter.push(String::from("new"));
+    sorter.push(String::from("new")).expect("admit new");
     assert_eq!(sorter.finish().next(), Some(Ok("new")));
 }
 
@@ -137,7 +149,7 @@ fn arena_dedup_and_visitation_share_history() {
         .dedup(dedup)
         .build_in(&mut arena);
     for value in ["b", "a", "a", "b", "c"] {
-        sorter.push(value.to_owned());
+        sorter.push(value.to_owned()).expect("admit value");
     }
     let mut output = sorter.finish();
     assert_eq!(output.next(), Some(Ok("a")));

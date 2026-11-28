@@ -1,3 +1,5 @@
+//! Check paired-read ordering and record behavior.
+
 use std::{cmp::Ordering, mem::size_of};
 
 use get_size2::GetSize;

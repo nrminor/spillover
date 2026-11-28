@@ -1,3 +1,5 @@
+//! Ingest parser records into reusable arena-backed storage.
+
 use std::io::{self, Write};
 
 use spillover_bio::{
@@ -11,7 +13,7 @@ struct ParserRecord<'a> {
 }
 
 impl ParserRecord<'_> {
-    fn as_view(&self) -> SeqRecordView<'_> {
+    const fn as_view(&self) -> SeqRecordView<'_> {
         SeqRecordView::new(self.name, self.sequence, self.quality)
     }
 }
@@ -69,10 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sorted_records = sorter.finish()?;
 
     // The output owns its runs, so the arena is available before consumption.
-    assert!(
-        arena.is_empty(),
-        "finish releases the active arena contents"
-    );
+    if !arena.is_empty() {
+        return Err("finish did not release the active arena contents".into());
+    }
 
     let stdout = io::stdout();
     let mut sink = TabSeparated {

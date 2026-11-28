@@ -45,13 +45,13 @@ impl<I, K> Keyed<I, K> {
 
     /// The associated item.
     #[must_use]
-    pub fn item(&self) -> &I {
+    pub const fn item(&self) -> &I {
         &self.item
     }
 
     /// The original stored key for the associated item.
     #[must_use]
-    pub fn stored_key(&self) -> &K {
+    pub const fn stored_key(&self) -> &K {
         &self.stored_key
     }
 }
@@ -65,7 +65,7 @@ impl<'item, I: ?Sized, K> Keyed<&'item I, K> {
 
     /// Borrow the associated item and stored key together.
     #[must_use]
-    pub fn borrowed(&self) -> Keyed<&I, &K> {
+    pub const fn borrowed(&self) -> Keyed<&I, &K> {
         Keyed {
             item: self.item,
             stored_key: &self.stored_key,
@@ -75,13 +75,13 @@ impl<'item, I: ?Sized, K> Keyed<&'item I, K> {
 
 impl<'item, I: ?Sized, K> Keyed<&'item I, &'item K> {
     /// Pair a record with its key at a trusted source or merge boundary.
-    pub(crate) fn trusted(item: &'item I, stored_key: &'item K) -> Self {
+    pub(crate) const fn trusted(item: &'item I, stored_key: &'item K) -> Self {
         Self { item, stored_key }
     }
 }
 
 struct Located<'source, I> {
-    source: &'source [I],
+    item: &'source I,
     source_slot: usize,
 }
 
@@ -89,7 +89,7 @@ impl<I> std::ops::Deref for Located<'_, I> {
     type Target = I;
 
     fn deref(&self) -> &I {
-        &self.source[self.source_slot]
+        self.item
     }
 }
 
@@ -106,7 +106,7 @@ pub struct KeyedEntryCompare<'a, I, O> {
 }
 
 impl<'a, I, O: KeyedOrder> KeyedEntryCompare<'a, I, O> {
-    pub(crate) fn new(items: &'a [I], order: &'a O) -> Self {
+    pub(crate) const fn new(items: &'a [I], order: &'a O) -> Self {
         Self { items, order }
     }
 
@@ -116,16 +116,16 @@ impl<'a, I, O: KeyedOrder> KeyedEntryCompare<'a, I, O> {
     {
         let first_missing_slot = entries.len();
         assert!(first_missing_slot <= self.items.len());
-        for source_slot in first_missing_slot..self.items.len() {
-            let located = Located {
-                source: self.items,
-                source_slot,
-            };
+        for (source_slot, item) in self.items.iter().enumerate().skip(first_missing_slot) {
+            let located = Located { item, source_slot };
             let entry = Keyed::new(located, self.order);
             entries.push(entry);
         }
     }
 
+    // Slots originate from enumerate; sorting only permutes entries and the
+    // borrowed source slice cannot change length while this comparator lives.
+    #[allow(clippy::indexing_slicing, reason = "source slots remain in bounds")]
     pub(crate) fn ordered_records<'records>(
         &'records self,
         entries: &'records [Keyed<usize, O::StoredKey>],
@@ -141,6 +141,9 @@ impl<I, O> crate::compare::Compare<Keyed<usize, O::StoredKey>> for KeyedEntryCom
 where
     O: KeyedOrder + crate::compare::Compare<I>,
 {
+    // Slots originate from enumerate; sorting only permutes entries and the
+    // borrowed source slice cannot change length while this comparator lives.
+    #[allow(clippy::indexing_slicing, reason = "source slots remain in bounds")]
     fn compare(
         &self,
         left: &Keyed<usize, O::StoredKey>,
@@ -191,7 +194,7 @@ impl KeyMemory {
 
     /// Bound the heap retained by a derived key.
     #[must_use]
-    pub fn retained_heap(bytes: usize) -> Self {
+    pub const fn retained_heap(bytes: usize) -> Self {
         Self {
             retained_heap_bytes: bytes,
             derivation_scratch_bytes: 0,
@@ -200,16 +203,16 @@ impl KeyMemory {
 
     /// Bound additional temporary memory during key derivation.
     #[must_use]
-    pub fn with_derivation_scratch(mut self, bytes: usize) -> Self {
+    pub const fn with_derivation_scratch(mut self, bytes: usize) -> Self {
         self.derivation_scratch_bytes = bytes;
         self
     }
 
-    pub(crate) fn retained_heap_bytes(&self) -> usize {
+    pub(crate) const fn retained_heap_bytes(&self) -> usize {
         self.retained_heap_bytes
     }
 
-    pub(crate) fn derivation_scratch_bytes(&self) -> usize {
+    pub(crate) const fn derivation_scratch_bytes(&self) -> usize {
         self.derivation_scratch_bytes
     }
 }
@@ -277,7 +280,9 @@ pub trait SortKey<T: ?Sized> {
 
 /// A [`Compare<T>`](crate::compare::Compare) implementation that
 /// compares items by extracting keys via a [`SortKey`] and
-/// delegating to a key comparator. This adapts the `SortKey` builder path
+/// delegating to a key comparator.
+///
+/// This adapts the `SortKey` builder path
 /// to record comparison; complete-order sorting supplies record comparison directly.
 ///
 /// Cloning a `KeyCompare` is cheap when both the sort key and
@@ -291,7 +296,7 @@ pub struct KeyCompare<SK, Cmp> {
 impl<SK, Cmp> KeyCompare<SK, Cmp> {
     /// Create a new item comparator from a sort key and a key
     /// comparator.
-    pub fn new(sort_key: SK, compare: Cmp) -> Self {
+    pub const fn new(sort_key: SK, compare: Cmp) -> Self {
         Self { sort_key, compare }
     }
 }

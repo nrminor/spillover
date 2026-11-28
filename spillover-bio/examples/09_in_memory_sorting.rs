@@ -26,7 +26,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // A slice can be reordered but cannot shrink.
     Builder::new().sort_by_name().sort_slice(&mut reads);
-    assert_eq!(reads[0].name(), b"read-a");
+    if reads.first().map(SeqRecord::name) != Some(b"read-a".as_slice()) {
+        return Err("name sort did not put read-a first".into());
+    }
 
     // Sort and physically remove adjacent duplicates in the original Vec.
     // The first sorted AA record has the lower quality bytes and is retained.
@@ -35,8 +37,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .sort_by_illumina()
         .dedup_by_sequence()
         .sort_vec(&mut reads);
-    assert_eq!(reads.len(), 2);
-    assert_eq!(reads.as_ptr(), allocation);
+    if reads.len() != 2 || reads.as_ptr() != allocation {
+        return Err("deduplication did not compact two reads in place".into());
+    }
     println!("Compacted collection:");
     for read in &reads {
         show(read);
@@ -45,7 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Transfer that allocation into a sorter and append more input.
     // Use build() instead to start with an empty owned batch.
     let mut sorter = Builder::new().sort_by_name().build_from(reads);
-    sorter.push(SeqRecord::new("read-b", "CC", "##"));
+    sorter.push(SeqRecord::new("read-b", "CC", "##"))?;
     println!("Owned output:");
     for result in sorter.finish() {
         let record = result?;
@@ -65,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         SeqRecord::new("arena-b", "AA", "II"),
         SeqRecord::new("arena-a", "AA", "!!"),
     ] {
-        sorter.push(&record.as_view());
+        sorter.push(&record.as_view())?;
     }
     let mut output = sorter.finish();
     println!("Arena output:");
@@ -81,19 +84,24 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // All output views are now finished. The next build clears logical contents,
     // retaining capacity; it does not treat the old arena contents as input.
-    assert!(!arena.is_empty());
+    if arena.is_empty() {
+        return Err("arena unexpectedly empty after sorting".into());
+    }
     let capacity = arena.capacity();
     let next = Builder::new().sort_by_name().arena(&mut arena).build();
-    assert_eq!(next.finish().count(), 0);
-    assert!(arena.is_empty());
-    assert_eq!(arena.capacity(), capacity);
+    if next.finish().count() != 0 {
+        return Err("new arena-backed batch was not empty".into());
+    }
+    if !arena.is_empty() || arena.capacity() != capacity {
+        return Err("arena contents or retained capacity changed unexpectedly".into());
+    }
 
     // Pairs remain atomic; pair arena storage and built-in dedup are unsupported.
     let mut sorter = Builder::new().sort_by_illumina_pairs().build();
     for (name, sequence) in [("pair-b", "TT"), ("pair-a", "AA")] {
         let r1 = SeqRecord::new(name, sequence, "!!");
         let r2 = SeqRecord::new(name, "CC", "##");
-        sorter.push(ReadPair::from_mates(r1, r2));
+        sorter.push(ReadPair::from_mates(r1, r2))?;
     }
     println!("Pair output:");
     for result in sorter.finish() {

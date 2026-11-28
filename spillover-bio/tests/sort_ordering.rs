@@ -1,3 +1,5 @@
+//! Check sequencing record ordering across supported sort keys.
+
 use std::cmp::Ordering;
 
 use proptest::prelude::*;
@@ -569,36 +571,36 @@ proptest! {
 
     #[test]
     fn sequence_order_record_comparator_is_consistent_for_generated_records(
-        (a, b, c) in small_record_triple(),
+        triple in small_record_triple(),
     ) {
-        let records = [a, b, c];
+        let records: [_; 3] = triple.into();
 
         assert_record_comparator_is_consistent(&SequenceOrder::<1>, &records);
     }
 
     #[test]
     fn illumina_order_record_comparator_is_consistent_for_generated_records(
-        (a, b, c) in small_record_triple(),
+        triple in small_record_triple(),
     ) {
-        let records = [a, b, c];
+        let records: [_; 3] = triple.into();
 
         assert_record_comparator_is_consistent(&ILLUMINA_ORDER, &records);
     }
 
     #[test]
     fn name_order_record_comparator_is_consistent_for_generated_records(
-        (a, b, c) in small_record_triple(),
+        triple in small_record_triple(),
     ) {
-        let records = [a, b, c];
+        let records: [_; 3] = triple.into();
 
         assert_record_comparator_is_consistent(&NameOrder, &records);
     }
 
     #[test]
     fn length_order_record_comparator_is_consistent_for_generated_records(
-        (a, b, c) in small_record_triple(),
+        triple in small_record_triple(),
     ) {
-        let records = [a, b, c];
+        let records: [_; 3] = triple.into();
 
         assert_record_comparator_is_consistent(&LengthOrder, &records);
     }
@@ -608,7 +610,7 @@ proptest! {
         left in named_record(),
         right in named_record(),
     ) {
-        let records = [left, right];
+        let records: [_; 2] = (left, right).into();
 
         assert_key_and_record_order_are_compatible(&NameOrder, &records);
     }
@@ -618,7 +620,7 @@ proptest! {
         left in length_record(),
         right in length_record(),
     ) {
-        let records = [left, right];
+        let records: [_; 2] = (left, right).into();
 
         assert_key_and_record_order_are_compatible(&LengthOrder, &records);
     }

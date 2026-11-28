@@ -101,6 +101,10 @@ impl<const N: usize, R: SeqRecordParts> EstimateSortMemory<R> for RadixThenRefin
     }
 }
 
+#[allow(
+    clippy::indexing_slicing,
+    reason = "byte_pos is below N; byte buckets index 256-element tables; bucket counts partition entries into disjoint in-bounds intervals, and an out-of-place item has an available destination"
+)]
 fn sort_entries<const N: usize, E>(
     entries: &mut [E],
     byte_pos: usize,
@@ -112,46 +116,58 @@ fn sort_entries<const N: usize, E>(
         return;
     }
 
+    // Every entry contributes to exactly one bucket, so each count and the
+    // sum of all counts are bounded by entries.len().
     let mut counts: BucketTable = [0; BUCKETS];
     for entry in entries.iter() {
         let bucket = usize::from(key(entry).0[byte_pos]);
-        counts[bucket] += 1;
+        counts[bucket] = counts[bucket].saturating_add(1);
     }
 
     let mut offsets: BucketTable = [0; BUCKETS];
-    let mut running = 0;
+    let mut running: usize = 0;
     for (offset, count) in offsets.iter_mut().zip(&counts) {
         *offset = running;
-        running += count;
+        running = running.saturating_add(*count);
     }
 
     let mut cursors = offsets;
-    for bucket in 0..BUCKETS {
-        let bucket_end = offsets[bucket] + counts[bucket];
+    for (bucket, (&offset, &count)) in offsets.iter().zip(&counts).enumerate() {
+        let bucket_end = offset.saturating_add(count);
         while cursors[bucket] < bucket_end {
             let position = cursors[bucket];
             let item_bucket = usize::from(key(&entries[position]).0[byte_pos]);
             if item_bucket == bucket {
-                cursors[bucket] += 1;
+                // This cursor advances within its bucket, whose end is at most
+                // entries.len(); saturation therefore cannot occur.
+                cursors[bucket] = cursors[bucket].saturating_add(1);
             } else {
                 let target = cursors[item_bucket];
                 entries.swap(position, target);
-                cursors[item_bucket] += 1;
+                // The out-of-place item guarantees an unfilled destination
+                // in this bucket, so this increment is also at most entries.len().
+                cursors[item_bucket] = cursors[item_bucket].saturating_add(1);
             }
         }
     }
 
-    let mut start = 0;
+    let mut start: usize = 0;
     for &count in &counts {
-        let end = start + count;
+        let end = start.saturating_add(count);
         if count > 1 {
             let bucket = &mut entries[start..end];
-            sort_entries(bucket, byte_pos + 1, key, compare);
+            // The early return establishes byte_pos < N, so the next byte
+            // is at most N and saturation cannot occur.
+            sort_entries(bucket, byte_pos.saturating_add(1), key, compare);
         }
         start = end;
     }
 }
 
+#[allow(
+    clippy::indexing_slicing,
+    reason = "enumerated source slots form a permutation; following its cycles replaces links with in-range fixed points"
+)]
 fn apply_permutation<const N: usize, R>(records: &mut [R], entries: &mut [TemporaryEntry<N>]) {
     for start in 0..entries.len() {
         let mut destination = start;
@@ -168,6 +184,10 @@ fn apply_permutation<const N: usize, R>(records: &mut [R], entries: &mut [Tempor
 }
 
 impl<const N: usize> RadixThenRefine<N> {
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "sources are enumerated from chunk and only reordered while the chunk remains unchanged during comparisons"
+    )]
     fn sort_impl<R: SeqRecordParts>(chunk: &mut [R], cmp: &impl Fn(&R, &R) -> Ordering) {
         let mut entries: Vec<TemporaryEntry<N>> = chunk
             .iter()
@@ -209,6 +229,73 @@ mod tests {
         a.sequence()
             .cmp(b.sequence())
             .then_with(|| a.quality().cmp(b.quality()))
+    }
+
+    #[test]
+    fn radix_buckets_preserve_permutation_at_thresholds() {
+        for count in [0, 1, 63, 64, 65, 256] {
+            for single_bucket in [false, true] {
+                let keys: Vec<u8> = (0..=u8::MAX).rev().take(count).collect();
+                let mut records: Vec<_> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(source, &byte)| (if single_bucket { 7 } else { byte }, source))
+                    .collect();
+                let mut expected = records.clone();
+                expected.sort_unstable();
+                let mut entries: Vec<_> = records
+                    .iter()
+                    .enumerate()
+                    .map(|(source, &(byte, _))| TemporaryEntry {
+                        source,
+                        key: PackedSequenceKey([byte]),
+                    })
+                    .collect();
+                let compare = |left: &TemporaryEntry<1>, right: &TemporaryEntry<1>| {
+                    left.key
+                        .cmp(&right.key)
+                        .then(left.source.cmp(&right.source))
+                };
+                sort_entries(&mut entries, 0, &|entry| &entry.key, &compare);
+                apply_permutation(&mut records, &mut entries);
+                assert_eq!(
+                    records, expected,
+                    "count={count}, single_bucket={single_bucket}"
+                );
+                assert!(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .all(|(i, entry)| entry.source == i)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn permutation_follows_cycles_and_fixed_points() {
+        let mut records = vec![0, 1, 2, 3, 4, 5];
+        // A three-cycle, a two-cycle, and a fixed point, all obtained by
+        // reordering entries initially constructed from source enumeration.
+        let mut entries: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(source, _)| TemporaryEntry {
+                source,
+                key: PackedSequenceKey::<0>([]),
+            })
+            .collect();
+        entries.swap(0, 1);
+        entries.swap(1, 2);
+        entries.swap(3, 4);
+        apply_permutation(&mut records, &mut entries);
+        assert_eq!(records, [1, 2, 0, 4, 3, 5]);
+        assert!(
+            entries
+                .iter()
+                .enumerate()
+                .all(|(i, entry)| entry.source == i)
+        );
     }
 
     #[test]

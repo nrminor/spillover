@@ -161,6 +161,7 @@ struct ByteKey;
 struct ByteCursor<R> {
     source: R,
     current: Vec<u8>,
+    positioned: bool,
 }
 
 struct ByteWriter<W>(W);
@@ -173,6 +174,7 @@ impl Codec for ByteCodec {
         Ok(ByteCursor {
             source,
             current: Vec::new(),
+            positioned: false,
         })
     }
 }
@@ -182,6 +184,7 @@ impl<R: Read> CodecCursor for ByteCursor<R> {
     type Error = io::Error;
 
     fn advance(&mut self) -> io::Result<bool> {
+        self.positioned = false;
         self.current.clear();
         let mut length_prefix = [0_u8; 1];
         if self.source.read(&mut length_prefix)? == 0 {
@@ -191,14 +194,15 @@ impl<R: Read> CodecCursor for ByteCursor<R> {
         let record_length = usize::from(length_prefix[0]);
         self.current.resize(record_length, 0);
         self.source.read_exact(&mut self.current)?;
+        self.positioned = true;
         Ok(true)
     }
 
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> io::Result<Output> {
-        Ok(visit(self.current.as_slice()))
+    ) -> io::Result<Option<Output>> {
+        Ok(self.positioned.then(|| visit(self.current.as_slice())))
     }
 }
 
@@ -361,22 +365,14 @@ impl<R: Read> CodecCursor for ScoreCursor<R> {
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> Result<Output, Self::Error> {
-        let (record, _) = self
-            .current
-            .as_ref()
-            .expect("current access requires a positioned cursor");
-        Ok(visit(record))
+    ) -> Result<Option<Output>, Self::Error> {
+        Ok(self.current.as_ref().map(|(record, _)| visit(record)))
     }
 }
 
 impl<R: Read> KeyedCodecCursor<StoredScore> for ScoreCursor<R> {
-    fn current_key(&self) -> Result<StoredScore, Self::Error> {
-        let (_, stored_score) = self
-            .current
-            .as_ref()
-            .expect("key access requires a positioned cursor");
-        Ok(StoredScore(*stored_score))
+    fn current_key(&self) -> Result<Option<StoredScore>, Self::Error> {
+        Ok(self.current.as_ref().map(|(_, score)| StoredScore(*score)))
     }
 }
 
@@ -604,12 +600,8 @@ impl<R: Read> CodecCursor for MissingCurrentCursor<R> {
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> io::Result<Output> {
-        let record = self
-            .current
-            .as_ref()
-            .expect("current access requires a positioned cursor");
-        Ok(visit(record))
+    ) -> io::Result<Option<Output>> {
+        Ok(self.current.as_ref().map(visit))
     }
 }
 
@@ -694,22 +686,14 @@ impl<R: Read> CodecCursor for KeyedNumberCursor<R> {
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> io::Result<Output> {
-        let (record, _) = self
-            .current
-            .as_ref()
-            .expect("current access requires a positioned cursor");
-        Ok(visit(record))
+    ) -> io::Result<Option<Output>> {
+        Ok(self.current.as_ref().map(|(record, _)| visit(record)))
     }
 }
 
 impl<R: Read> KeyedCodecCursor<u8> for KeyedNumberCursor<R> {
-    fn current_key(&self) -> io::Result<u8> {
-        let (_, stored_key) = self
-            .current
-            .as_ref()
-            .expect("key access requires a positioned cursor");
-        Ok(*stored_key)
+    fn current_key(&self) -> io::Result<Option<u8>> {
+        Ok(self.current.as_ref().map(|(_, key)| *key))
     }
 }
 
@@ -988,7 +972,9 @@ fn unkeyed_byte_budget_preflushes_old_window_before_insertion() {
     assert!(
         matches!(
             &result,
-            Err(MergeError::Codec(AdmissionCodecError::RejectedOne))
+            Err(spillover::sorter::PushError::Run(MergeError::Codec(
+                AdmissionCodecError::RejectedOne
+            )))
         ),
         "expected old-window preflush to reject one, got {result:?}"
     );
@@ -1061,7 +1047,9 @@ fn from_inputs_budget_includes_allocating_summary_envelope() {
     assert!(
         matches!(
             &result,
-            Err(MergeError::Codec(AdmissionCodecError::RejectedOne))
+            Err(spillover::sorter::PushError::Run(MergeError::Codec(
+                AdmissionCodecError::RejectedOne
+            )))
         ),
         "expected the old record to be rejected, got {result:?}"
     );
@@ -1074,7 +1062,10 @@ impl Add<&WitnessSummary> for &WitnessSummary {
 
     fn add(self, other: &WitnessSummary) -> WitnessSummary {
         let mut combined = Box::new([0; 32]);
-        combined[0] = self.0[0].saturating_add(other.0[0]).min(63);
+        let [first, ..] = combined.as_mut();
+        let [left, ..] = self.0.as_ref();
+        let [right, ..] = other.0.as_ref();
+        *first = left.saturating_add(*right).min(63);
         WitnessSummary(combined)
     }
 }
@@ -1098,7 +1089,10 @@ impl spillover::key::KeyedOrder for WitnessOrder {
 impl spillover::key::DeriveKey<u64> for WitnessOrder {
     fn derive_key(&self, item: &u64) -> Vec<u8> {
         let mut key = vec![0; 256];
-        key[0] = u8::try_from((*item).min(63)).expect("capped weight fits");
+        let [weight, ..] = item.min(&63).to_le_bytes();
+        if let Some(first) = key.first_mut() {
+            *first = weight;
+        }
         key
     }
 }
@@ -1109,15 +1103,20 @@ impl spillover::key::EstimateKeyMemory<u64> for WitnessOrder {
     }
 }
 
-struct WitnessSort;
+struct WitnessSort<'a>(&'a Cell<bool>);
 
 impl<C: Compare<spillover::key::Keyed<usize, Vec<u8>>> + ?Sized>
-    ChunkSorter<spillover::key::Keyed<usize, Vec<u8>>, C> for WitnessSort
+    ChunkSorter<spillover::key::Keyed<usize, Vec<u8>>, C> for WitnessSort<'_>
 {
     fn sort(&self, items: &mut [spillover::key::Keyed<usize, Vec<u8>>], cmp: &C) {
-        let weight = items.iter().fold(0_u8, |total, entry| {
-            total.saturating_add(entry.stored_key()[0]).min(63)
-        });
+        let mut weight = 0_u8;
+        for entry in items.iter() {
+            let Some(&key_weight) = entry.stored_key().first() else {
+                self.0.set(true);
+                return;
+            };
+            weight = weight.saturating_add(key_weight).min(63);
+        }
         let scratch = if weight >= 63 {
             vec![0_u8; 600]
         } else {
@@ -1129,7 +1128,7 @@ impl<C: Compare<spillover::key::Keyed<usize, Vec<u8>>> + ?Sized>
     }
 }
 
-impl SortMemorySummary for WitnessSort {
+impl SortMemorySummary for WitnessSort<'_> {
     type Summary = WitnessSummary;
 
     fn summary(&self) -> WitnessSummary {
@@ -1141,10 +1140,12 @@ impl SortMemorySummary for WitnessSort {
     }
 }
 
-impl SummarizeSortInput<u64> for WitnessSort {
+impl SummarizeSortInput<u64> for WitnessSort<'_> {
     fn summarize(&self, input: &u64) -> WitnessSummary {
         let mut summary = Box::new([0; 32]);
-        summary[0] = u8::try_from((*input).min(63)).expect("capped weight fits");
+        let [weight, ..] = input.min(&63).to_le_bytes();
+        let [first, ..] = summary.as_mut();
+        *first = weight;
         WitnessSummary(summary)
     }
 
@@ -1153,9 +1154,10 @@ impl SummarizeSortInput<u64> for WitnessSort {
     }
 }
 
-impl EstimateSortMemory<spillover::key::Keyed<usize, Vec<u8>>, WitnessSummary> for WitnessSort {
+impl EstimateSortMemory<spillover::key::Keyed<usize, Vec<u8>>, WitnessSummary> for WitnessSort<'_> {
     fn sort_memory(&self, _: usize, summary: &WitnessSummary) -> SortMemory {
-        let bytes = if summary.0[0] >= 63 { 600 } else { 0 };
+        let [weight, ..] = summary.0.as_ref();
+        let bytes = if *weight >= 63 { 600 } else { 0 };
         SortMemory::temporary(bytes)
     }
 }
@@ -1206,13 +1208,13 @@ impl<R: Read> CodecCursor for WitnessCursor<R> {
     fn with_current<Output>(
         &mut self,
         _: impl FnOnce(&u64) -> Output,
-    ) -> Result<Output, Self::Error> {
+    ) -> Result<Option<Output>, Self::Error> {
         Err(WitnessError::UnexpectedOperation)
     }
 }
 
 impl<R: Read> KeyedCodecCursor<Vec<u8>> for WitnessCursor<R> {
-    fn current_key(&self) -> Result<Vec<u8>, Self::Error> {
+    fn current_key(&self) -> Result<Option<Vec<u8>>, Self::Error> {
         Err(WitnessError::UnexpectedOperation)
     }
 }
@@ -1251,18 +1253,25 @@ fn keyed_from_inputs_preflushes_old_window_with_heap_and_scratch() {
     // or sort scratch from the pair leaves 712 or 625 bytes, respectively.
     let mut merge_config = MergeConfig::default();
     merge_config.write_buffer_bytes = 1;
+    let invalid_key = Cell::new(false);
     let mut sorter = spillover::sorter::Builder::new()
         .order(WitnessOrder)
         .keyed_codec(WitnessCodec)
-        .chunk_sort(WitnessSort)
+        .chunk_sort(WitnessSort(&invalid_key))
         .merge_config(merge_config)
         .memory_budget(ByteLimit::new(1100).from_inputs())
         .build();
 
     sorter.push(32_u64).expect("first input fits");
     let result = sorter.push(31_u64);
+    assert!(!invalid_key.get(), "witness keys must not be empty");
     assert!(
-        matches!(result, Err(MergeError::Codec(WitnessError::OldRejected))),
+        matches!(
+            result,
+            Err(spillover::sorter::PushError::Run(MergeError::Codec(
+                WitnessError::OldRejected
+            )))
+        ),
         "expected old-window rejection, got {result:?}"
     );
 }
@@ -1405,7 +1414,10 @@ fn owned_unkeyed_budget_includes_spill_writer() {
     sorter.push(first).expect("first push should succeed");
     let result = sorter.push(second);
     assert!(
-        matches!(result, Err(MergeError::Io(_))),
+        matches!(
+            result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "second push should attempt a spill, got {result:?}"
     );
 }
@@ -1431,7 +1443,10 @@ fn last_limit_call_controls_spill_mode_and_value() {
     sorter.push(&record).expect("final count limit admits one");
     let result = sorter.push(&record);
     assert!(
-        matches!(result, Err(MergeError::Io(_))),
+        matches!(
+            result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "final count limit must spill at two records, got {result:?}"
     );
     drop(sorter);
@@ -1446,7 +1461,10 @@ fn last_limit_call_controls_spill_mode_and_value() {
         .build();
     let result = sorter.push(&record);
     assert!(
-        matches!(result, Err(MergeError::Io(_))),
+        matches!(
+            result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "final byte limit must spill the oversized singleton, got {result:?}"
     );
 }
@@ -1809,7 +1827,10 @@ fn arena_keyed_measured_admits_oversized_before_failed_commit() {
     let record = SeqRecordView::new(b"oversized", b"ACGT", b"!!!!");
     let result = sorter.push(&record);
     assert!(
-        matches!(result, Err(MergeError::Io(_))),
+        matches!(
+            result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "push should fail during commit, got {result:?}"
     );
 
@@ -1847,7 +1868,10 @@ fn arena_keyed_measured_preflushes_before_payload_replacement() {
     let second = SeqRecordView::new(&name, b"A", b"!");
     let second_result = sorter.push(&second);
     assert!(
-        matches!(second_result, Err(MergeError::Io(_))),
+        matches!(
+            second_result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "second push should fail during preflush, got {second_result:?}"
     );
 
@@ -1885,7 +1909,10 @@ fn arena_unkeyed_measured_preflushes_before_payload_replacement() {
     let second = SeqRecordView::new(&name, b"A", b"!");
     let second_result = sorter.push(&second);
     assert!(
-        matches!(second_result, Err(MergeError::Io(_))),
+        matches!(
+            second_result,
+            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+        ),
         "second push should fail during preflush, got {second_result:?}"
     );
 
@@ -1910,11 +1937,17 @@ fn arena_unkeyed_item_retry_does_not_admit_on_failed_spill() {
 
     let first = SeqRecordView::new(b"a", b"AC", b"!!");
     let first_result = sorter.push(&first);
-    assert!(matches!(first_result, Err(MergeError::Io(_))));
+    assert!(matches!(
+        first_result,
+        Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+    ));
 
     let second = SeqRecordView::new(b"second", b"G", b"#");
     let second_result = sorter.push(&second);
-    assert!(matches!(second_result, Err(MergeError::Io(_))));
+    assert!(matches!(
+        second_result,
+        Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+    ));
 
     drop(sorter);
     assert_eq!(arena.byte_len(), 5);
@@ -1965,11 +1998,11 @@ fn arena_sorter_clears_arena_after_finish() {
             .push(&SeqRecordView::new(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
             .expect("push should succeed");
 
-        let results: Vec<SeqRecord> = sorter
-            .finish()
-            .expect("finish should succeed")
-            .map(|r| r.expect("each record should decode"))
-            .collect();
+        let output = sorter.finish().expect("finish should succeed");
+        let mut results = Vec::new();
+        for record in output {
+            results.push(record.expect("each record should decode"));
+        }
 
         assert_eq!(results.len(), 1);
     }
@@ -2124,7 +2157,10 @@ fn bio_dedup_modes_share_history_between_owned_and_borrowed_traversal() {
     ];
 
     for (algorithm, records, expected) in cases {
-        let events = records.into_iter().map(Ok).collect::<Vec<_>>();
+        let mut events = Vec::new();
+        for record in records {
+            events.push(Ok(record));
+        }
         let source = BioEvents(events.into_iter());
         let mut output = Deduplicated::new(source, Some(algorithm));
         assert_eq!(output.next().expect("first").expect("record"), first);
@@ -2823,11 +2859,11 @@ fn empty_input_produces_empty_output() {
         .max_buffer_items(100)
         .build();
 
-    let results: Vec<SeqRecord> = sorter
-        .finish()
-        .expect("finish")
-        .map(|r| r.expect("decode"))
-        .collect();
+    let output = sorter.finish().expect("finish");
+    let mut results = Vec::new();
+    for record in output {
+        results.push(record.expect("decode"));
+    }
 
     assert!(results.is_empty());
 }
@@ -3142,11 +3178,11 @@ fn all_identical_records_sort_and_preserve_count() {
             .expect("push");
     }
 
-    let results: Vec<SeqRecord> = sorter
-        .finish()
-        .expect("finish")
-        .map(|r| r.expect("decode"))
-        .collect();
+    let output = sorter.finish().expect("finish");
+    let mut results = Vec::new();
+    for record in output {
+        results.push(record.expect("decode"));
+    }
 
     assert_eq!(
         results.len(),
@@ -3398,7 +3434,10 @@ mod proptests {
     fn record_multiplicities(records: &[SeqRecord]) -> BTreeMap<RecordFields, usize> {
         let mut counts = BTreeMap::new();
         for record in records {
-            *counts.entry(record_fields(record)).or_default() += 1;
+            let count = counts.entry(record_fields(record)).or_insert(0_usize);
+            // Each increment consumes a distinct slice element, so the count
+            // cannot exceed records.len(), itself representable as usize.
+            *count = count.saturating_add(1);
         }
         counts
     }
@@ -3423,13 +3462,15 @@ mod proptests {
             SeqRecord::new(name, sequence, quality)
         });
 
-        let generated_records = sequences.into_iter().enumerate().map(|(index, sequence)| {
-            let name = format!("generated-{index}");
-            let score = u8::try_from(index % 41)
-                .expect("generated quality score modulo 41 must fit in one byte");
-            let quality = vec![b'!' + score; sequence.len()];
-            SeqRecord::new(name, sequence, quality)
-        });
+        let generated_records = sequences
+            .into_iter()
+            .zip((b'!'..=b'I').cycle())
+            .enumerate()
+            .map(|(index, (sequence, quality_byte))| {
+                let name = format!("generated-{index}");
+                let quality = vec![quality_byte; sequence.len()];
+                SeqRecord::new(name, sequence, quality)
+            });
 
         fixed_records
             .into_iter()
@@ -3475,8 +3516,7 @@ mod proptests {
 
     fn records_follow_accelerated_sequence_order(records: &[SeqRecord]) -> bool {
         records.windows(2).all(|pair| {
-            let left = &pair[0];
-            let right = &pair[1];
+            let [left, right] = pair else { return false };
             (
                 sequence_prefix_ranks(left.sequence()),
                 left.sequence(),
@@ -3492,25 +3532,27 @@ mod proptests {
     fn count_sequence_quality_inversions(records: &[SeqRecord]) -> usize {
         records
             .windows(2)
-            .filter(|pair| {
-                (pair[0].sequence(), pair[0].quality()) > (pair[1].sequence(), pair[1].quality())
+            .filter(|pair| match pair {
+                [left, right] => {
+                    (left.sequence(), left.quality()) > (right.sequence(), right.quality())
+                }
+                _ => false,
             })
             .count()
     }
 
-    fn expected_binned_quality_byte(byte: u8) -> u8 {
+    const fn expected_binned_quality_byte(byte: u8) -> u8 {
         let score = byte.saturating_sub(33);
-        let binned = match score {
-            0..=1 => 0,
-            2..=9 => 6,
-            10..=19 => 15,
-            20..=24 => 22,
-            25..=29 => 27,
-            30..=34 => 33,
-            35..=39 => 37,
-            _ => 40,
-        };
-        binned + 33
+        match score {
+            0..=1 => 33,
+            2..=9 => 39,
+            10..=19 => 48,
+            20..=24 => 55,
+            25..=29 => 60,
+            30..=34 => 66,
+            35..=39 => 70,
+            _ => 73,
+        }
     }
 
     fn record_with_expected_binned_quality(record: &SeqRecord) -> SeqRecord {
@@ -3538,10 +3580,13 @@ mod proptests {
     fn record_with_expected_split_name(record: &SeqRecord) -> SeqRecord {
         let name = record.name();
         let first_space = name.iter().position(|byte| *byte == b' ');
-        let name = if first_space.is_some() && first_space == name.len().checked_sub(1) {
-            &name[..name.len() - 1]
-        } else {
-            name
+        let name = match (first_space, name.split_last()) {
+            (Some(position), Some((b' ', prefix)))
+                if Some(position) == name.len().checked_sub(1) =>
+            {
+                prefix
+            }
+            _ => name,
         };
         SeqRecord::new(name, record.sequence(), record.quality())
     }
@@ -3556,9 +3601,11 @@ mod proptests {
     fn equal_sequences_are_contiguous(records: &[SeqRecord]) -> bool {
         let mut finished = BTreeSet::new();
         for pair in records.windows(2) {
-            if pair[0].sequence() != pair[1].sequence() {
-                finished.insert(pair[0].sequence().to_vec());
-                if finished.contains(pair[1].sequence()) {
+            if let [left, right] = pair
+                && left.sequence() != right.sequence()
+            {
+                finished.insert(left.sequence().to_vec());
+                if finished.contains(right.sequence()) {
                     return false;
                 }
             }
@@ -3579,15 +3626,15 @@ mod proptests {
         output: impl Iterator<Item = Result<SeqRecord, E>>,
         description: &str,
         limit: Option<usize>,
-    ) -> Vec<SeqRecord> {
+    ) -> Result<Vec<SeqRecord>, String> {
         output
             .enumerate()
             .map(|(index, item)| {
-                item.unwrap_or_else(|error| {
-                    match limit {
-                        Some(limit) => panic!("{description}: decode output record {index} with configured spill limit {limit}: {error:?}"),
-                        None => panic!("{description}: decode output record {index}: {error:?}"),
-                    }
+                item.map_err(|error| {
+                    limit.map_or_else(
+                        || format!("{description}: decode output record {index}: {error:?}"),
+                        |limit| format!("{description}: decode output record {index} with configured spill limit {limit}: {error:?}"),
+                    )
                 })
             })
             .collect()
@@ -3597,8 +3644,16 @@ mod proptests {
         qualities: &[u8],
         fan_in: usize,
     ) -> Result<(), TestCaseError> {
-        let expected_run_count = fan_in * fan_in + 1;
-        prop_assert_eq!(qualities.len(), expected_run_count);
+        let expected_run_count = fan_in
+            .checked_mul(fan_in)
+            .and_then(|count| count.checked_add(1))
+            .ok_or_else(|| TestCaseError::fail("fan-in run count overflow"))?;
+        if qualities.len() != expected_run_count {
+            return Err(TestCaseError::fail(format!(
+                "expected {expected_run_count} qualities, got {}",
+                qualities.len()
+            )));
+        }
 
         let records: Vec<SeqRecord> = qualities
             .iter()
@@ -3606,41 +3661,58 @@ mod proptests {
             .map(|(index, quality)| {
                 let name = format!("record-{index}");
                 let sequence = if index % 2 == 0 { b"Ca" } else { b"cA" };
-                let quality = [b'!' + quality % 41; 2];
-                SeqRecord::new(name, sequence, quality)
+                let byte = b'!'
+                    .checked_add(quality % 41)
+                    .ok_or_else(|| TestCaseError::fail("quality byte overflow"))?;
+                let quality = [byte; 2];
+                Ok(SeqRecord::new(name, sequence, quality))
             })
-            .collect();
+            .collect::<Result<_, TestCaseError>>()?;
 
         let config = {
             let mut config = MergeConfig::default();
             config.max_fan_in = NonZeroUsize::new(fan_in)
-                .expect("generated fan-in values 2 through 4 must be nonzero");
+                .ok_or_else(|| TestCaseError::fail("fan-in must be nonzero"))?;
             config
         };
         let merger = RunMerger::new(DryIceCodec::new(), ILLUMINA_ORDER.unkeyed(), config);
-        let runs: Vec<_> = records.iter().enumerate().map(|(index, record)| {
-            merger.spill_sorted([record.clone()]).unwrap_or_else(|error| {
-                panic!("raw accelerated sort: write one-record sorted run {index}, fan-in {fan_in}: {error:?}")
+        let runs: Vec<_> = records
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                merger.spill_sorted([record.clone()]).map_err(|error| {
+                    TestCaseError::fail(format!(
+                        "raw accelerated sort: write run {index}, fan-in {fan_in}: {error:?}"
+                    ))
+                })
             })
-        }).collect();
+            .collect::<Result<_, _>>()?;
 
-        prop_assert_eq!(runs.len(), expected_run_count);
-        let output = merger.merge(runs).unwrap_or_else(|error| {
-            panic!("raw accelerated sort: merge {expected_run_count} one-record sorted runs, fan-in {fan_in}: {error:?}")
-        });
+        if runs.len() != expected_run_count {
+            return Err(TestCaseError::fail(format!(
+                "expected {expected_run_count} runs, got {}",
+                runs.len()
+            )));
+        }
+        let output = merger.merge(runs).map_err(|error| {
+            TestCaseError::fail(format!(
+                "raw accelerated sort: merge {expected_run_count} runs, fan-in {fan_in}: {error:?}"
+            ))
+        })?;
         let description = format!("raw accelerated merge, fan-in {fan_in}");
-        let output = collect_decoded_records(output, &description, None);
+        let output =
+            collect_decoded_records(output, &description, None).map_err(TestCaseError::fail)?;
 
-        prop_assert!(
-            record_multiplicities(&output) == record_multiplicities(&records),
-            "raw accelerated merge changed record fields or multiplicities, fan-in {}",
-            fan_in
-        );
-        prop_assert!(
-            records_follow_accelerated_sequence_order(&output),
-            "raw accelerated merge produced out-of-order records, fan-in {}",
-            fan_in
-        );
+        if record_multiplicities(&output) != record_multiplicities(&records) {
+            return Err(TestCaseError::fail(format!(
+                "raw accelerated merge changed record fields or multiplicities, fan-in {fan_in}"
+            )));
+        }
+        if !records_follow_accelerated_sequence_order(&output) {
+            return Err(TestCaseError::fail(format!(
+                "raw accelerated merge produced out-of-order records, fan-in {fan_in}"
+            )));
+        }
         Ok(())
     }
 
@@ -3723,7 +3795,8 @@ mod proptests {
                 )
             });
             let description = format!("raw accelerated sort with fan-in {fan_in}");
-            let output = collect_decoded_records(output, &description, Some(1));
+            let output =
+                collect_decoded_records(output, &description, Some(1)).expect("decode records");
 
             assert_eq!(
                 record_multiplicities(&output),
@@ -3762,7 +3835,10 @@ mod proptests {
         let result = sorter.push(pair);
 
         assert!(
-            matches!(result, Err(MergeError::Io(_))),
+            matches!(
+                result,
+                Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+            ),
             "raw accelerated pair sort must attempt a spill at the second pair, configured limit 2; got {result:?}"
         );
     }
@@ -3804,9 +3880,12 @@ mod proptests {
                 }),
                 "raw keyed pair codec ended before pair {index}"
             );
-            let key = cursor.current_key().unwrap_or_else(|error| {
-                panic!("raw keyed pair codec: read key for pair {index}: {error:?}")
-            });
+            let key = cursor
+                .current_key()
+                .unwrap_or_else(|error| {
+                    panic!("raw keyed pair codec: read key for pair {index}: {error:?}")
+                })
+                .expect("positioned pair key");
             let expected_key = if index == 0 { [0, 0] } else { [64, 0] };
             assert_eq!(
                 key.0, expected_key,
@@ -3860,7 +3939,8 @@ mod proptests {
             panic!("raw name sort: finalize sorter for 15/16/17-byte prefixes, spill limit 2: {error:?}")
         });
         let output =
-            collect_decoded_records(output, "raw name sort with boundary prefixes", Some(2));
+            collect_decoded_records(output, "raw name sort with boundary prefixes", Some(2))
+                .expect("decode records");
 
         assert_eq!(
             record_multiplicities(&output),
@@ -3872,6 +3952,9 @@ mod proptests {
                 .all(|pair| pair[0].name() <= pair[1].name())
         );
     }
+
+    const TWO_BIT_SORT: &str = "TwoBitExact accelerated sort";
+    const BINNED_SORT: &str = "binned-quality accelerated sort";
 
     #[test]
     fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_limit() {
@@ -3895,8 +3978,8 @@ mod proptests {
             let compact = compact.finish().unwrap_or_else(|error| {
                 panic!("TwoBitExact accelerated sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let compact =
-                collect_decoded_records(compact, "TwoBitExact accelerated sort", Some(limit));
+            let compact = collect_decoded_records(compact, TWO_BIT_SORT, Some(limit))
+                .expect("decode records");
             let compact_inversions = count_sequence_quality_inversions(&compact);
             let mut dedup = Builder::new()
                 .sort_by_illumina()
@@ -3920,7 +4003,8 @@ mod proptests {
                 dedup,
                 "TwoBitExact accelerated sequence dedup",
                 Some(limit),
-            );
+            )
+            .expect("decode records");
             let residual_duplicates = dedup.len() - distinct_sequences(&dedup).len();
 
             let mut binned = Builder::new()
@@ -3941,7 +4025,7 @@ mod proptests {
                 panic!("binned-quality accelerated sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
             let binned =
-                collect_decoded_records(binned, "binned-quality accelerated sort", Some(limit));
+                collect_decoded_records(binned, BINNED_SORT, Some(limit)).expect("decode records");
             let binned_inversions = binned
                 .windows(2)
                 .filter(|pair| pair[0].quality() > pair[1].quality())
@@ -3966,7 +4050,8 @@ mod proptests {
             let split = split.finish().unwrap_or_else(|error| {
                 panic!("split-name name sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let split = collect_decoded_records(split, "split-name name sort", Some(limit));
+            let split = collect_decoded_records(split, "split-name name sort", Some(limit))
+                .expect("decode records");
             let name_inversions = split
                 .windows(2)
                 .filter(|pair| pair[0].name() > pair[1].name())
@@ -3995,23 +4080,27 @@ mod proptests {
             quality_offset in 0u8..41,
             sequence_offset in 0usize..6,
         ) {
-            for size in [63, 64, 65] {
+            for size in [63_usize, 64, 65] {
                 for add_different_first_byte in [false, true] {
                     let mut records = Vec::new();
                     for index in 0..size {
                         let sequence = {
                             let mut sequence = vec![b'A'; 153];
-                            sequence[151] = if (index + sequence_offset) % 2 == 0 { b'C' } else { b'A' };
-                            sequence[152] = if (index + sequence_offset) % 3 == 0 { b'C' } else { b'a' };
+                            let position = index.checked_add(sequence_offset).expect("fixture position fits");
+                            sequence[151] = if position % 2 == 0 { b'C' } else { b'A' };
+                            sequence[152] = if position % 3 == 0 { b'C' } else { b'a' };
                             sequence
                         };
                         let score = u8::try_from(index % 41).expect("radix record index modulo 41 must fit in one byte");
-                        let quality = vec![b'!' + (score + quality_offset) % 41; 153];
+                        let combined = score.checked_add(quality_offset).expect("fixture quality sum fits");
+                        let quality_byte = b'!'.checked_add(combined % 41).expect("fixture quality byte fits");
+                        let quality = vec![quality_byte; 153];
                         let name = format!("common-prefix-{index}");
                         records.push(SeqRecord::new(name, sequence, quality));
                     }
                     if add_different_first_byte {
-                        for index in 0..(66 - size) {
+                        let additional = 66_usize.checked_sub(size).expect("fixture size is at most 66");
+                        for index in 0..additional {
                             let name = format!("different-first-byte-{index}");
                             records.push(SeqRecord::new(name, b"C", b"!"));
                         }
@@ -4057,7 +4146,9 @@ mod proptests {
         ) {
             let records = records_from_sequences(sequences);
             prop_assert!(records.len() >= 2, "mixed traversal requires at least two input records");
-            let owned_count = 1 + prefix_length % (records.len() - 1);
+            let remaining = records.len().checked_sub(1).expect("at least two records");
+            let offset = prefix_length.checked_rem(remaining).expect("at least one remaining record");
+            let owned_count = 1_usize.checked_add(offset).expect("owned prefix fits");
 
             let mut sorter = Builder::new()
                 .sort_by_illumina()
@@ -4131,7 +4222,7 @@ mod proptests {
             let output = sorter.finish().unwrap_or_else(|error| {
                 panic!("raw accelerated arena: finalize sorter, spill limit {limit}: {error:?}")
             });
-            let actual = collect_decoded_records(output, "raw accelerated arena", Some(limit));
+            let actual = collect_decoded_records(output, "raw accelerated arena", Some(limit)).expect("decode records");
 
             prop_assert!(arena.is_empty(), "raw accelerated arena retained input bytes, spill limit {}", limit);
             prop_assert!(record_multiplicities(&actual) == record_multiplicities(&records),
@@ -4254,11 +4345,11 @@ mod proptests {
             let sequential = sequential.finish().unwrap_or_else(|error| {
                 panic!("raw accelerated sequential sort: finalize sorter, spill limit {limit}: {error:?}")
             });
-            let sequential = collect_decoded_records(sequential, "raw accelerated sequential sort", Some(limit));
+            let sequential = collect_decoded_records(sequential, "raw accelerated sequential sort", Some(limit)).expect("decode records");
             let parallel = parallel.finish().unwrap_or_else(|error| {
                 panic!("raw accelerated parallel sort: finalize sorter, spill limit {limit}: {error:?}")
             });
-            let parallel = collect_decoded_records(parallel, "raw accelerated parallel sort", Some(limit));
+            let parallel = collect_decoded_records(parallel, "raw accelerated parallel sort", Some(limit)).expect("decode records");
 
             let expected = record_multiplicities(&records);
             for (kind, output) in [("sequential", &sequential), ("parallel", &parallel)] {
@@ -4307,17 +4398,17 @@ mod proptests {
             let accelerated = accelerated.finish().unwrap_or_else(|error| {
                 panic!("raw accelerated sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let accelerated = collect_decoded_records(accelerated, "raw accelerated sort", Some(limit));
+            let accelerated = collect_decoded_records(accelerated, "raw accelerated sort", Some(limit)).expect("decode records");
 
             let exact = exact.finish().unwrap_or_else(|error| {
                 panic!("raw exact sequence sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let exact = collect_decoded_records(exact, "raw exact sequence sort", Some(limit));
+            let exact = collect_decoded_records(exact, "raw exact sequence sort", Some(limit)).expect("decode records");
 
             let dedup = dedup.finish().unwrap_or_else(|error| {
                 panic!("raw accelerated sequence dedup: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let dedup = collect_decoded_records(dedup, "raw accelerated sequence dedup", Some(limit));
+            let dedup = collect_decoded_records(dedup, "raw accelerated sequence dedup", Some(limit)).expect("decode records");
 
             let expected = record_multiplicities(&records);
             prop_assert!(record_multiplicities(&accelerated) == expected, "raw accelerated sort changed record fields or multiplicities, spill limit {}", limit);
@@ -4367,12 +4458,12 @@ mod proptests {
             let all = all.finish().unwrap_or_else(|error| {
                 panic!("binned-quality accelerated sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let all = collect_decoded_records(all, "binned-quality accelerated sort", Some(limit));
+            let all = collect_decoded_records(all, "binned-quality accelerated sort", Some(limit)).expect("decode records");
 
             let dedup = dedup.finish().unwrap_or_else(|error| {
                 panic!("binned-quality accelerated sequence dedup: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let dedup = collect_decoded_records(dedup, "binned-quality accelerated sequence dedup", Some(limit));
+            let dedup = collect_decoded_records(dedup, "binned-quality accelerated sequence dedup", Some(limit)).expect("decode records");
 
             // Binning can reverse quality comparisons; it does not change
             // sequences or stored keys, so grouping and complete dedup remain required.
@@ -4428,12 +4519,12 @@ mod proptests {
             let all = all.finish().unwrap_or_else(|error| {
                 panic!("TwoBitExact accelerated sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let all = collect_decoded_records(all, "TwoBitExact accelerated sort", Some(limit));
+            let all = collect_decoded_records(all, "TwoBitExact accelerated sort", Some(limit)).expect("decode records");
 
             let dedup = dedup.finish().unwrap_or_else(|error| {
                 panic!("TwoBitExact accelerated sequence dedup: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let dedup = collect_decoded_records(dedup, "TwoBitExact accelerated sequence dedup", Some(limit));
+            let dedup = collect_decoded_records(dedup, "TwoBitExact accelerated sequence dedup", Some(limit)).expect("decode records");
 
             // Case normalization preserves packed ranks but can invert raw
             // tiebreaks and separate decoded duplicates within a key group.
@@ -4490,12 +4581,12 @@ mod proptests {
             let all = all.finish().unwrap_or_else(|error| {
                 panic!("split-name name sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let all = collect_decoded_records(all, "split-name name sort", Some(limit));
+            let all = collect_decoded_records(all, "split-name name sort", Some(limit)).expect("decode records");
 
             let dedup = dedup.finish().unwrap_or_else(|error| {
                 panic!("split-name name dedup: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
             });
-            let dedup = collect_decoded_records(dedup, "split-name name dedup", Some(limit));
+            let dedup = collect_decoded_records(dedup, "split-name name dedup", Some(limit)).expect("decode records");
 
             // Empty descriptions lose their separator, potentially changing
             // name keys and separating decoded duplicates. Do not require

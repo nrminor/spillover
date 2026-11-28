@@ -25,7 +25,7 @@ pub struct PairCodec<C>(C);
 impl<C> PairCodec<C> {
     /// Wrap a configured ordinary or keyed dryice codec.
     #[must_use]
-    pub fn new(codec: C) -> Self {
+    pub const fn new(codec: C) -> Self {
         Self(codec)
     }
 }
@@ -113,12 +113,8 @@ where
     fn with_current<T>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> T,
-    ) -> Result<T, Self::Error> {
-        let pair = self
-            .current
-            .as_ref()
-            .ok_or(PairCodecError::MissingCurrent)?;
-        Ok(visit(pair))
+    ) -> Result<Option<T>, Self::Error> {
+        Ok(self.current.as_ref().map(visit))
     }
 }
 
@@ -160,7 +156,10 @@ where
         if !self.inner.advance()? {
             return Ok(false);
         }
-        let key = self.inner.current_key()?;
+        let key = self
+            .inner
+            .current_key()?
+            .ok_or(PairCodecError::MissingCurrent)?;
         let first = self
             .inner
             .take_owned()?
@@ -168,7 +167,10 @@ where
         if !self.inner.advance()? {
             return Err(PairCodecError::TruncatedPair);
         }
-        let second_key = self.inner.current_key()?;
+        let second_key = self
+            .inner
+            .current_key()?
+            .ok_or(PairCodecError::MissingCurrent)?;
         if key != second_key {
             return Err(PairCodecError::MismatchedKeys);
         }
@@ -185,12 +187,8 @@ where
     fn with_current<T>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> T,
-    ) -> Result<T, Self::Error> {
-        let pair = self
-            .current
-            .as_ref()
-            .ok_or(PairCodecError::MissingCurrent)?;
-        Ok(visit(pair))
+    ) -> Result<Option<T>, Self::Error> {
+        Ok(self.current.as_ref().map(visit))
     }
 }
 
@@ -212,8 +210,8 @@ where
     C: KeyedCodecCursor<K, Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
     K: Clone + PartialEq,
 {
-    fn current_key(&self) -> Result<K, Self::Error> {
-        self.key.clone().ok_or(PairCodecError::MissingCurrent)
+    fn current_key(&self) -> Result<Option<K>, Self::Error> {
+        Ok(self.key.clone())
     }
 }
 
@@ -331,5 +329,82 @@ impl<
         let inner =
             <KeyedDryIceCodec<K, S, Q, N> as EncodeKeyedRun<R>>::keyed_writer(&self.0, dest);
         KeyedPairWriter(inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MissingKeyCursor {
+        position: usize,
+        missing_at: usize,
+        current: Option<SeqRecord>,
+    }
+
+    impl CodecCursor for MissingKeyCursor {
+        type Record = SeqRecord;
+        type Error = DryIceError;
+
+        fn advance(&mut self) -> Result<bool, Self::Error> {
+            self.position = self.position.checked_add(1).ok_or_else(|| {
+                DryIceError::Io(std::io::Error::other("test cursor position overflow"))
+            })?;
+            self.current = Some(SeqRecord::new(b"mate", b"A", b"!"));
+            Ok(true)
+        }
+
+        fn with_current<T>(
+            &mut self,
+            visit: impl FnOnce(&Self::Record) -> T,
+        ) -> Result<Option<T>, Self::Error> {
+            Ok(self.current.as_ref().map(visit))
+        }
+    }
+
+    impl KeyedCodecCursor<u8> for MissingKeyCursor {
+        fn current_key(&self) -> Result<Option<u8>, Self::Error> {
+            Ok((self.position != self.missing_at).then_some(7))
+        }
+    }
+
+    impl TakeOwned for MissingKeyCursor {
+        type Owned = SeqRecord;
+
+        fn take_owned(&mut self) -> Result<Option<Self::Owned>, Self::Error> {
+            Ok(self.current.take())
+        }
+    }
+
+    #[test]
+    fn missing_inner_key_on_either_mate_is_terminal() {
+        for missing_at in [1, 2] {
+            let inner = MissingKeyCursor {
+                position: 0,
+                missing_at,
+                current: None,
+            };
+            let mut cursor = KeyedPairCursor {
+                inner,
+                current: None,
+                key: None,
+                ended: false,
+            };
+            assert!(matches!(
+                cursor.advance(),
+                Err(PairCodecError::MissingCurrent)
+            ));
+            assert_eq!(cursor.inner.position, missing_at);
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                cursor.with_current(|_| called.set(true)).expect("access"),
+                None
+            );
+            assert!(!called.get());
+            assert_eq!(cursor.current_key().expect("key"), None);
+            assert!(cursor.take_owned().expect("take").is_none());
+            assert!(!cursor.advance().expect("fused"));
+            assert_eq!(cursor.inner.position, missing_at);
+        }
     }
 }

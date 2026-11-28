@@ -1,3 +1,5 @@
+//! Check in-memory sorter and storage lifecycle behavior.
+
 use std::{
     cell::{Cell, RefCell},
     cmp::Ordering,
@@ -11,18 +13,19 @@ use spillover::{
     chunk::{ChunkSorter, Sequential},
     compare::{Compare, Natural},
     dedup::AdjacentDeduplicator,
-    sorter::{ChunkBuffer, in_memory::Builder},
+    sorter::{BufferError, ChunkBuffer, StageInput, in_memory::Builder},
 };
 
 struct ObserveAllocation<'a> {
     pointer: &'a Cell<*const u64>,
-    calls: &'a Cell<usize>,
+    calls: &'a Cell<Option<usize>>,
 }
 
 impl<C: Compare<u64>> ChunkSorter<u64, C> for ObserveAllocation<'_> {
     fn sort(&self, values: &mut [u64], order: &C) {
         self.pointer.set(values.as_ptr());
-        self.calls.set(self.calls.get() + 1);
+        self.calls
+            .set(self.calls.get().and_then(|count| count.checked_add(1)));
         Sequential.sort(values, order);
     }
 }
@@ -34,7 +37,7 @@ fn build_from_keeps_element_allocation_and_spare_capacity_for_pushes() {
     let original_pointer = input.as_ptr();
     let original_capacity = input.capacity();
     let observed_pointer = Cell::new(std::ptr::null());
-    let calls = Cell::new(0);
+    let calls = Cell::new(Some(0));
     let algorithm = ObserveAllocation {
         pointer: &observed_pointer,
         calls: &calls,
@@ -45,10 +48,10 @@ fn build_from_keeps_element_allocation_and_spare_capacity_for_pushes() {
         .build_from(input);
     // Fill all transferred spare slots without requiring growth.
     for _ in 2..original_capacity {
-        sorter.push(5);
+        sorter.push(5).expect("admit value");
     }
     let output = sorter.finish();
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), Some(1));
     assert_eq!(observed_pointer.get(), original_pointer);
     let values = output
         .collect::<Result<Vec<_>, Infallible>>()
@@ -61,12 +64,17 @@ fn build_from_keeps_element_allocation_and_spare_capacity_for_pushes() {
 
 struct Tracked {
     id: usize,
-    drops: Rc<RefCell<[usize; 4]>>,
+    drops: Rc<RefCell<[Option<usize>; 4]>>,
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        self.drops.borrow_mut()[self.id] += 1;
+        let mut drops = self.drops.borrow_mut();
+        if let Some(count) = drops.get_mut(self.id) {
+            *count = count.and_then(|value| value.checked_add(1));
+        } else {
+            *drops = [None; 4];
+        }
     }
 }
 
@@ -78,7 +86,7 @@ impl Compare<Tracked> for ById {
     }
 }
 
-fn tracked_records(drops: &Rc<RefCell<[usize; 4]>>) -> Vec<Tracked> {
+fn tracked_records(drops: &Rc<RefCell<[Option<usize>; 4]>>) -> Vec<Tracked> {
     [3, 1, 0, 2]
         .into_iter()
         .map(|id| Tracked {
@@ -90,17 +98,17 @@ fn tracked_records(drops: &Rc<RefCell<[usize; 4]>>) -> Vec<Tracked> {
 
 #[test]
 fn dropping_unfinished_sorter_drops_each_original_once() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let input = tracked_records(&drops);
     let sorter = Builder::new().sort_by(ById).build_from(input);
-    assert_eq!(*drops.borrow(), [0; 4]);
+    assert_eq!(*drops.borrow(), [Some(0); 4]);
     drop(sorter);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
 #[test]
 fn dropping_partial_output_preserves_yielded_record_and_drops_the_rest() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let input = tracked_records(&drops);
     let mut output = Builder::new().sort_by(ById).build_from(input).finish();
     let first = output
@@ -109,14 +117,14 @@ fn dropping_partial_output_preserves_yielded_record_and_drops_the_rest() {
         .expect("infallible output");
     assert_eq!(first.id, 0);
     drop(output);
-    assert_eq!(*drops.borrow(), [0, 1, 1, 1]);
+    assert_eq!(*drops.borrow(), [Some(0), Some(1), Some(1), Some(1)]);
     drop(first);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
 #[test]
 fn sink_error_drops_current_and_unvisited_records_once() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let input = tracked_records(&drops);
     let output = Builder::new().sort_by(ById).build_from(input).finish();
     let mut calls = 0;
@@ -127,12 +135,12 @@ fn sink_error_drops_current_and_unvisited_records_once() {
     });
     assert!(matches!(result, Err(SortedItemsError::Sink("stop"))));
     assert_eq!(calls, 1);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
 #[test]
 fn sink_panic_drops_current_and_unvisited_records_once() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let input = tracked_records(&drops);
     let output = Builder::new().sort_by(ById).build_from(input).finish();
     let calls = Cell::new(0);
@@ -147,38 +155,39 @@ fn sink_panic_drops_current_and_unvisited_records_once() {
     }));
     assert!(result.is_err());
     assert_eq!(calls.get(), 1);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
-struct PanicComparison;
+struct PanicComparison<F>(F);
 
-impl Compare<Tracked> for PanicComparison {
+impl<F: Fn() -> Ordering> Compare<Tracked> for PanicComparison<F> {
     fn compare(&self, _: &Tracked, _: &Tracked) -> Ordering {
-        panic!("injected comparison panic");
+        (self.0)()
     }
 }
 
 #[test]
 fn comparison_panic_during_sort_vec_keeps_all_originals_and_allocation() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let mut input = tracked_records(&drops);
     let pointer = input.as_ptr();
     let capacity = input.capacity();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Builder::new().sort_by(PanicComparison).sort_vec(&mut input);
+        let order = PanicComparison(|| panic!("injected comparison panic"));
+        Builder::new().sort_by(order).sort_vec(&mut input);
     }));
     assert!(result.is_err());
     assert_eq!(input.len(), 4);
     assert_eq!(input.as_ptr(), pointer);
     assert_eq!(input.capacity(), capacity);
-    assert_eq!(*drops.borrow(), [0; 4]);
+    assert_eq!(*drops.borrow(), [Some(0); 4]);
     // A failed sort promises validity, not rollback or any particular ordering.
     drop(input);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
 struct RejectThenPanic {
-    matches: Rc<Cell<usize>>,
+    matches: Rc<Cell<Option<usize>>>,
 }
 
 impl AdjacentDeduplicator<Tracked> for RejectThenPanic {
@@ -189,20 +198,20 @@ impl AdjacentDeduplicator<Tracked> for RejectThenPanic {
     fn replace(&mut self, (): ()) {}
 
     fn matches(&self, _: &Tracked) -> bool {
-        let calls = self.matches.get() + 1;
+        let calls = self.matches.get().and_then(|count| count.checked_add(1));
         self.matches.set(calls);
-        assert_eq!(calls, 1, "injected dedup panic after first rejection");
+        assert_eq!(calls, Some(1), "injected dedup panic after first rejection");
         true
     }
 }
 
 #[test]
 fn dedup_panic_after_rejection_preserves_allocation_and_drops_each_original_once() {
-    let drops = Rc::new(RefCell::new([0; 4]));
+    let drops = Rc::new(RefCell::new([Some(0); 4]));
     let mut input = tracked_records(&drops);
     let pointer = input.as_ptr();
     let capacity = input.capacity();
-    let matches = Rc::new(Cell::new(0));
+    let matches = Rc::new(Cell::new(Some(0)));
     let algorithm = RejectThenPanic {
         matches: Rc::clone(&matches),
     };
@@ -213,15 +222,18 @@ fn dedup_panic_after_rejection_preserves_allocation_and_drops_each_original_once
             .sort_vec(&mut input);
     }));
     assert!(result.is_err());
-    assert_eq!(matches.get(), 2);
+    assert_eq!(matches.get(), Some(2));
     assert_eq!(input.as_ptr(), pointer);
     assert_eq!(input.capacity(), capacity);
-    assert_eq!(*drops.borrow(), [0, 1, 0, 0]);
+    assert_eq!(*drops.borrow(), [Some(0), Some(1), Some(0), Some(0)]);
     drop(input);
-    assert_eq!(*drops.borrow(), [1; 4]);
+    assert_eq!(*drops.borrow(), [Some(1); 4]);
 }
 
-struct TextStorage(Vec<String>);
+struct TextStorage<'a> {
+    values: Vec<String>,
+    prefix: &'a str,
+}
 
 struct TextItems<'a>(Vec<&'a str>);
 
@@ -240,48 +252,88 @@ impl<'a> IntoIterator for TextItems<'a> {
     }
 }
 
-impl<'a> ChunkBuffer for &'a mut TextStorage {
+impl<'a> ChunkBuffer for &'a mut TextStorage<'_> {
     type Item = &'a str;
     type Items = TextItems<'a>;
 
     fn items(self) -> Self::Items {
-        let views = self.0.iter().map(String::as_str).collect();
+        let views = self.values.iter().map(String::as_str).collect();
         TextItems(views)
     }
 
     fn clear(self) {
-        self.0.clear();
+        self.values.clear();
     }
 }
 
-impl Extend<String> for TextStorage {
-    fn extend<I: IntoIterator<Item = String>>(&mut self, input: I) {
-        self.0.extend(input);
+impl StageInput<String> for TextStorage<'_> {
+    type Error = BufferError;
+    type Projection = ();
+
+    fn insert<E, F, Output>(&mut self, input: String, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, ()) -> Result<Output, E>,
+    {
+        let output = before(self, ())?;
+        self.values.try_reserve(1).map_err(BufferError::Reserve)?;
+        self.values.push(input);
+        Ok(output)
+    }
+}
+
+impl StageInput<&str> for TextStorage<'_> {
+    type Error = BufferError;
+    type Projection = ();
+
+    fn insert<E, F, Output>(&mut self, input: &str, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, ()) -> Result<Output, E>,
+    {
+        let prefix = self.prefix;
+        let output = before(self, ())?;
+        let length = prefix
+            .len()
+            .checked_add(input.len())
+            .ok_or(BufferError::CapacityOverflow)?;
+        let mut value = String::new();
+        value.try_reserve(length).map_err(BufferError::Reserve)?;
+        self.values.try_reserve(1).map_err(BufferError::Reserve)?;
+        value.push_str(prefix);
+        value.push_str(input);
+        self.values.push(value);
+        Ok(output)
     }
 }
 
 // Deliberately no codec, summary, memory estimate, Clone, Send, or Sync bounds.
-struct LocalSort<'a>(&'a Cell<usize>);
+struct LocalSort<'a>(&'a Cell<Option<usize>>);
 
 impl<T, C: Compare<T>> ChunkSorter<T, C> for LocalSort<'_> {
     fn sort(&self, items: &mut [T], order: &C) {
-        self.0.set(self.0.get() + 1);
+        self.0
+            .set(self.0.get().and_then(|count| count.checked_add(1)));
         Sequential.sort(items, order);
     }
 }
 
 #[test]
 fn custom_buffer_container_and_algorithm_need_only_memory_sort_capabilities() {
-    let mut storage = TextStorage(vec![String::from("stale")]);
-    let calls = Cell::new(0);
+    let prefix = String::from("a");
+    let mut storage = TextStorage {
+        values: vec![String::from("stale")],
+        prefix: &prefix,
+    };
+    let calls = Cell::new(Some(0));
     let mut sorter = Builder::new()
         .sort_by(Natural)
         .chunk_sort(LocalSort(&calls))
         .build_in(&mut storage);
-    sorter.push(String::from("zebra"));
-    sorter.push(String::from("apple"));
+    sorter.push(String::from("zebra")).expect("admit owned");
+    sorter.push("pple").expect("admit configured input");
     let mut output = sorter.finish();
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), Some(1));
     assert_eq!(output.next(), Some(Ok("apple")));
     let mut remaining = Vec::new();
     output

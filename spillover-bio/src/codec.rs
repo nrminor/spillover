@@ -97,7 +97,7 @@ impl Default for DryIceCodec {
 impl<S, Q, N> DryIceCodec<S, Q, N> {
     /// Set the target number of records per dryice block.
     #[must_use]
-    pub fn with_block_records(mut self, n: usize) -> Self {
+    pub const fn with_block_records(mut self, n: usize) -> Self {
         self.target_block_records = n;
         self
     }
@@ -222,7 +222,7 @@ impl<K, S, Q, N> Copy for KeyedDryIceCodec<K, S, Q, N> {}
 impl<K, S, Q, N> KeyedDryIceCodec<K, S, Q, N> {
     /// Set the target number of records per dryice block.
     #[must_use]
-    pub fn with_block_records(mut self, n: usize) -> Self {
+    pub const fn with_block_records(mut self, n: usize) -> Self {
         self.target_block_records = n;
         self
     }
@@ -341,14 +341,18 @@ fn own_record<R: SeqRecordParts + ?Sized>(record: &R) -> SeqRecord {
 }
 
 /// Dryice cursor with borrowed record access and optional owned output.
-pub struct ReaderAdapter<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>(
-    DecodedRecord<R, S, Q, N, K>,
-);
+pub struct ReaderAdapter<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> {
+    record: DecodedRecord<R, S, Q, N, K>,
+    positioned: bool,
+}
 
 impl<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> ReaderAdapter<R, S, Q, N, K> {
-    fn new(reader: DryIceReader<R, S, Q, N, K>) -> Self {
+    const fn new(reader: DryIceReader<R, S, Q, N, K>) -> Self {
         let record = DecodedRecord { reader };
-        Self(record)
+        Self {
+            record,
+            positioned: false,
+        }
     }
 }
 
@@ -359,14 +363,17 @@ impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> CodecCursor
     type Error = DryIceError;
 
     fn advance(&mut self) -> Result<bool, DryIceError> {
-        self.0.reader.next_record()
+        self.positioned = false;
+        let positioned = self.record.reader.next_record()?;
+        self.positioned = positioned;
+        Ok(positioned)
     }
 
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> Result<Output, DryIceError> {
-        Ok(visit(&self.0))
+    ) -> Result<Option<Output>, DryIceError> {
+        Ok(self.positioned.then(|| visit(&self.record)))
     }
 }
 
@@ -376,16 +383,19 @@ impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> TakeOwned
     type Owned = SeqRecord;
 
     fn take_owned(&mut self) -> Result<Option<Self::Owned>, DryIceError> {
-        let record = self.with_current(own_record)?;
-        Ok(Some(record))
+        self.with_current(own_record)
     }
 }
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K: RecordKey + Clone>
     KeyedCodecCursor<K> for ReaderAdapter<R, S, Q, N, K>
 {
-    fn current_key(&self) -> Result<K, DryIceError> {
-        self.0.reader.record_key()
+    fn current_key(&self) -> Result<Option<K>, DryIceError> {
+        if self.positioned {
+            self.record.reader.record_key().map(Some)
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -499,58 +509,101 @@ mod tests {
     }
 
     #[test]
-    fn unkeyed_writer_accepts_unsized_records() -> Result<(), DryIceError> {
+    fn reader_position_controls_access_and_owned_materialization() {
+        let codec = DryIceCodec::new();
+        let mut bytes = Vec::new();
+        let mut writer = <DryIceCodec as EncodeRun<SeqRecord>>::writer(&codec, &mut bytes);
+        let record = SeqRecord::new(b"r", b"AC", b"!!");
+        writer.write(&record).expect("write");
+        writer.finish().expect("finish");
+        let mut cursor = codec.cursor(bytes.as_slice()).expect("open");
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            cursor.with_current(|_| called.set(true)).expect("access"),
+            None
+        );
+        assert_eq!(cursor.take_owned().expect("take"), None);
+        assert!(!called.get());
+        assert!(cursor.advance().expect("advance"));
+        let first_pointer = cursor
+            .with_current(|r| r.sequence().as_ptr())
+            .expect("access")
+            .expect("current");
+        let second_pointer = cursor
+            .with_current(|r| r.sequence().as_ptr())
+            .expect("access")
+            .expect("current");
+        assert_eq!(first_pointer, second_pointer);
+        assert_eq!(cursor.take_owned().expect("take"), Some(record));
+        assert!(!cursor.advance().expect("EOF"));
+        assert_eq!(
+            cursor.with_current(|_| called.set(true)).expect("access"),
+            None
+        );
+        assert_eq!(cursor.take_owned().expect("take"), None);
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn unkeyed_writer_accepts_unsized_records() {
         let record = TestRecord([b'A']);
         let record: &TestRecord<[u8]> = &record;
         let codec = DryIceCodec::new();
         let mut bytes = Vec::new();
         let mut writer = <_ as EncodeRun<TestRecord<[u8]>>>::writer(&codec, &mut bytes);
-        writer.write(record)?;
-        CodecWriter::<TestRecord<[u8]>>::finish(writer)?;
+        writer.write(record).expect("write");
+        CodecWriter::<TestRecord<[u8]>>::finish(writer).expect("finish");
 
-        let mut cursor = codec.cursor(bytes.as_slice())?;
-        assert!(cursor.advance()?);
-        cursor.with_current(|decoded| {
-            assert_eq!(decoded.name(), b"read");
-            assert_eq!(decoded.sequence(), b"A");
-            assert_eq!(decoded.quality(), b"!");
-        })?;
+        let mut cursor = codec.cursor(bytes.as_slice()).expect("open");
+        assert!(cursor.advance().expect("advance"));
+        let visited = cursor
+            .with_current(|decoded| {
+                assert_eq!(decoded.name(), b"read");
+                assert_eq!(decoded.sequence(), b"A");
+                assert_eq!(decoded.quality(), b"!");
+            })
+            .expect("access");
+        assert_eq!(visited, Some(()));
         assert_eq!(
-            cursor.take_owned()?,
+            cursor.take_owned().expect("take"),
             Some(SeqRecord::new(b"read", b"A", b"!"))
         );
-        assert!(!cursor.advance()?);
-        Ok(())
+        assert!(!cursor.advance().expect("EOF"));
     }
 
     #[test]
-    fn keyed_writer_accepts_unsized_records_through_both_cursors() -> Result<(), DryIceError> {
+    fn keyed_writer_accepts_unsized_records_through_both_cursors() {
         let record = TestRecord([b'A']);
         let record: &TestRecord<[u8]> = &record;
         let codec = DryIceCodec::new().with_illumina_key();
         let entry = spillover::key::Keyed::derive(record, &crate::sort::ILLUMINA_ORDER);
         let mut bytes = Vec::new();
         let mut writer = <_ as EncodeKeyedRun<TestRecord<[u8]>>>::keyed_writer(&codec, &mut bytes);
-        writer.write_keyed(entry.borrowed())?;
-        KeyedCodecWriter::<TestRecord<[u8]>, _>::finish(writer)?;
+        writer.write_keyed(entry.borrowed()).expect("write");
+        KeyedCodecWriter::<TestRecord<[u8]>, _>::finish(writer).expect("finish");
 
-        let mut keyed_cursor = codec.keyed_cursor(bytes.as_slice())?;
-        let mut ordinary_cursor = codec.cursor(bytes.as_slice())?;
+        let mut keyed_cursor = codec.keyed_cursor(bytes.as_slice()).expect("open keyed");
+        let mut ordinary_cursor = codec.cursor(bytes.as_slice()).expect("open ordinary");
         for cursor in [&mut keyed_cursor, &mut ordinary_cursor] {
-            assert!(cursor.advance()?);
-            assert_eq!(&cursor.current_key()?, entry.stored_key());
-            cursor.with_current(|decoded| {
-                assert_eq!(decoded.name(), b"read");
-                assert_eq!(decoded.sequence(), b"A");
-                assert_eq!(decoded.quality(), b"!");
-            })?;
+            assert!(cursor.advance().expect("advance"));
             assert_eq!(
-                cursor.take_owned()?,
+                cursor.current_key().expect("key").as_ref(),
+                Some(entry.stored_key())
+            );
+            let visited = cursor
+                .with_current(|decoded| {
+                    assert_eq!(decoded.name(), b"read");
+                    assert_eq!(decoded.sequence(), b"A");
+                    assert_eq!(decoded.quality(), b"!");
+                })
+                .expect("access");
+            assert_eq!(visited, Some(()));
+            assert_eq!(
+                cursor.take_owned().expect("take"),
                 Some(SeqRecord::new(b"read", b"A", b"!"))
             );
-            assert!(!cursor.advance()?);
+            assert!(!cursor.advance().expect("EOF"));
         }
-        Ok(())
     }
 
     #[test]
@@ -579,7 +632,8 @@ mod tests {
                         "current view should borrow the positioned record"
                     );
                 })
-                .expect("with_current should succeed");
+                .expect("with_current should succeed")
+                .expect("current record should be available");
             let record = reader
                 .take_owned()
                 .expect("take_owned should succeed")
@@ -643,7 +697,12 @@ mod tests {
         let mut recovered_keys = Vec::new();
         let mut recovered_records = Vec::new();
         while reader.advance().expect("advance should succeed") {
-            recovered_keys.push(reader.current_key().expect("current_key should succeed"));
+            recovered_keys.push(
+                reader
+                    .current_key()
+                    .expect("current_key should succeed")
+                    .expect("key exists"),
+            );
             let record = reader
                 .take_owned()
                 .expect("take_owned should succeed")

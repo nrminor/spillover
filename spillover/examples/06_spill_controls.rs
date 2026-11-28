@@ -1,3 +1,5 @@
+//! Configure spill limits and inspect the resulting sorted stream.
+
 use std::{
     io::{BufReader, BufWriter, Read, Write},
     num::NonZeroUsize,
@@ -74,7 +76,7 @@ impl EncodeRun<u64> for U64Codec {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut merge_config = MergeConfig::default();
-    merge_config.max_fan_in = NonZeroUsize::new(2).expect("2 is non-zero");
+    merge_config.max_fan_in = NonZeroUsize::new(2).ok_or("fan-in must be non-zero")?;
 
     let mut sorter = Builder::new()
         .order(Natural)
@@ -90,7 +92,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_stream = sorter.finish()?;
     let collected: Result<Vec<u64>, _> = output_stream.collect();
     let output = collected?;
-    assert_eq!(output, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    if output != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        return Err(format!("unexpected sorted output: {output:?}").into());
+    }
     println!(
         "sorted {} values with forced small buffer + fan-in: {output:?}",
         output.len()

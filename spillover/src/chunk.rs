@@ -58,7 +58,7 @@ impl SortMemory {
 
     /// Additional workspace used only while sorting.
     #[must_use]
-    pub fn temporary(bytes: usize) -> Self {
+    pub const fn temporary(bytes: usize) -> Self {
         Self {
             retained_bytes: 0,
             scratch_bytes: bytes,
@@ -67,7 +67,7 @@ impl SortMemory {
 
     /// Workspace that may remain allocated between sorts.
     #[must_use]
-    pub fn retained(bytes: usize) -> Self {
+    pub const fn retained(bytes: usize) -> Self {
         Self {
             retained_bytes: bytes,
             scratch_bytes: 0,
@@ -76,20 +76,20 @@ impl SortMemory {
 
     /// Set additional call-scoped workspace.
     #[must_use]
-    pub fn with_scratch(mut self, bytes: usize) -> Self {
+    pub const fn with_scratch(mut self, bytes: usize) -> Self {
         self.scratch_bytes = bytes;
         self
     }
 
     /// Workspace that can overlap other phases.
     #[must_use]
-    pub fn retained_bytes(&self) -> usize {
+    pub const fn retained_bytes(&self) -> usize {
         self.retained_bytes
     }
 
     /// Additional workspace during sorting.
     #[must_use]
-    pub fn scratch_bytes(&self) -> usize {
+    pub const fn scratch_bytes(&self) -> usize {
         self.scratch_bytes
     }
 }

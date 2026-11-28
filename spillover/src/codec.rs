@@ -65,9 +65,9 @@ pub trait CodecCursor {
 
     /// Visit the current item in this cursor's borrowed representation.
     ///
-    /// The value passed to the callback is valid only for the callback. This is
-    /// valid only after [`advance`](Self::advance) returned `true`. Calling this
-    /// method must not advance the cursor or consume the current position.
+    /// The value passed to the callback is valid only for the callback. Returns
+    /// `None` without calling it when no record is available. Calling this method
+    /// must not advance the cursor or consume the current position.
     ///
     /// # Errors
     ///
@@ -75,7 +75,7 @@ pub trait CodecCursor {
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> Result<Output, Self::Error>;
+    ) -> Result<Option<Output>, Self::Error>;
 }
 
 /// Optional capability to transfer or materialize an owned current record.
@@ -181,12 +181,8 @@ where
     fn with_current<Output>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> Output,
-    ) -> Result<Output, Self::Error> {
-        let record = self
-            .current
-            .as_ref()
-            .expect("current access requires a positioned reader");
-        Ok(visit(record))
+    ) -> Result<Option<Output>, Self::Error> {
+        Ok(self.current.as_ref().map(visit))
     }
 }
 
@@ -252,14 +248,13 @@ pub trait KeyedCodecWriter<I: ?Sized, K> {
 pub trait KeyedCodecCursor<K>: CodecCursor {
     /// Return the stored key for the current entry.
     ///
-    /// Valid only after [`advance`](CodecCursor::advance) returned `true`.
-    /// Repeated calls must return the same key until the next call to
-    /// [`advance`](CodecCursor::advance).
+    /// Returns `None` when no key is available. Repeated calls before taking the
+    /// record or advancing must return the same key.
     ///
     /// # Errors
     ///
     /// Returns an error if reading or decoding the key fails.
-    fn current_key(&self) -> Result<K, Self::Error>;
+    fn current_key(&self) -> Result<Option<K>, Self::Error>;
 }
 
 /// Read-side extension for codecs that store a compact *record key*
@@ -392,6 +387,47 @@ mod tests {
     }
 
     #[test]
+    fn retained_cursor_clears_absent_and_failed_positions() {
+        let values = vec![Ok(7_u64), Err(std::io::Error::other("bad record"))];
+        let mut cursor = RetainedReader {
+            reader: values.into_iter(),
+            current: None,
+        };
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            cursor.with_current(|_| called.set(true)).expect("access"),
+            None
+        );
+        assert!(!called.get());
+        assert!(cursor.advance().expect("first"));
+        assert_eq!(
+            cursor.with_current(|value| *value).expect("access"),
+            Some(7)
+        );
+        assert!(cursor.advance().is_err());
+        assert_eq!(
+            cursor.with_current(|_| called.set(true)).expect("access"),
+            None
+        );
+        assert!(!called.get());
+        assert!(!cursor.advance().expect("EOF"));
+        assert_eq!(cursor.take_owned().expect("take"), None);
+    }
+
+    #[test]
+    fn retained_cursor_take_removes_current() {
+        let values = vec![Ok::<_, std::io::Error>(9_u64)];
+        let mut cursor = RetainedReader {
+            reader: values.into_iter(),
+            current: None,
+        };
+        assert!(cursor.advance().expect("first"));
+        assert_eq!(cursor.take_owned().expect("take"), Some(9));
+        assert_eq!(cursor.with_current(|value| *value).expect("access"), None);
+        assert_eq!(cursor.take_owned().expect("second take"), None);
+    }
+
+    #[test]
     fn codec_round_trips_single_item() {
         let mut buf = Vec::new();
         let mut writer = U64Codec.writer(&mut buf);
@@ -406,7 +442,7 @@ mod tests {
         let visited = reader
             .with_current(|item| *item)
             .expect("with_current should succeed");
-        assert_eq!(visited, 42, "current representation should match");
+        assert_eq!(visited, Some(42), "current representation should match");
         let item = reader
             .take_owned()
             .expect("take should succeed")

@@ -1,8 +1,13 @@
+//! Compare keyed and unkeyed sorting of sequencing records.
+
 use std::time::Instant;
 
 use spillover_bio::{Builder, DryIceCodec, SeqRecord};
 
-fn generate_records(count: usize, len: usize) -> Vec<SeqRecord> {
+fn generate_records(
+    count: usize,
+    len: usize,
+) -> Result<Vec<SeqRecord>, Box<dyn std::error::Error>> {
     let mut seed: u64 = 0xD0E5_F17E_CAFE_BABE;
     let mut out = Vec::with_capacity(count);
 
@@ -20,7 +25,8 @@ fn generate_records(count: usize, len: usize) -> Vec<SeqRecord> {
             };
             seq.push(base);
 
-            let q = b'!' + u8::try_from((seed >> 8) % 40).expect("quality in range");
+            let offset = u8::try_from((seed >> 8) % 40)?;
+            let q = b'!'.checked_add(offset).ok_or("quality byte overflow")?;
             qual.push(q);
         }
 
@@ -31,11 +37,11 @@ fn generate_records(count: usize, len: usize) -> Vec<SeqRecord> {
         ));
     }
 
-    out
+    Ok(out)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let records = generate_records(4_000, 150);
+    let records = generate_records(4_000, 150)?;
 
     // `sort_by_illumina()` is the high-throughput path for ordinary Illumina
     // reads. It uses a compact packed sequence key and radix chunk sorting, then
@@ -69,7 +75,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exact_out: Vec<SeqRecord> = exact.finish()?.collect::<Result<Vec<_>, _>>()?;
     let exact_elapsed = exact_start.elapsed();
 
-    assert_eq!(illumina_out.len(), exact_out.len());
+    if illumina_out.len() != exact_out.len() {
+        return Err("keyed and unkeyed output counts differ".into());
+    }
     println!("records: {}", illumina_out.len());
     println!("illumina elapsed: {illumina_elapsed:?}");
     println!("exact elapsed:    {exact_elapsed:?}");

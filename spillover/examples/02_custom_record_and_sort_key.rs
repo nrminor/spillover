@@ -1,3 +1,5 @@
+//! Sort custom records using a caller-defined key.
+
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
 use spillover::{

@@ -1,3 +1,5 @@
+//! Sort strings with a reversed case-insensitive comparator.
+
 use std::{
     cmp::Ordering,
     io::{self, BufRead, BufReader, BufWriter, Lines, Read, Write},
@@ -85,7 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_stream = sorter.finish()?;
     let collected: Result<Vec<String>, _> = output_stream.collect();
     let output = collected?;
-    assert_eq!(output, ["zeta", "Gamma", "delta", "beta", "Alpha"]);
+    if output != ["zeta", "Gamma", "delta", "beta", "Alpha"] {
+        return Err(format!("unexpected descending output: {output:?}").into());
+    }
     println!("case-insensitive descending: {output:?}");
 
     Ok(())

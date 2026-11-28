@@ -1,3 +1,5 @@
+//! Check in-memory bio sorter and arena lifecycle behavior.
+
 use std::{
     cell::Cell,
     convert::Infallible,
@@ -10,31 +12,24 @@ use spillover_bio::{
     sort::in_memory::Builder,
 };
 
-fn assert_replacement_batch(arena: &mut SeqRecordArena, capacity: usize) {
+type FixtureRecordFields = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+fn replacement_batch(
+    arena: &mut SeqRecordArena,
+) -> Result<Vec<FixtureRecordFields>, Box<dyn std::error::Error>> {
     let mut sorter = Builder::new().sort_by_name().arena(arena).build();
-    sorter.push(&SeqRecord::new("new-z", "GG", "!!"));
-    sorter.push(&SeqRecord::new("new-a", "C", "?"));
+    sorter.push(&SeqRecord::new("new-z", "GG", "!!"))?;
+    sorter.push(&SeqRecord::new("new-a", "C", "?"))?;
     let mut records = Vec::new();
-    sorter
-        .finish()
-        .items()
-        .try_for_each(|view| {
-            records.push((
-                view.name().to_vec(),
-                view.sequence().to_vec(),
-                view.quality().to_vec(),
-            ));
-            Ok::<(), Infallible>(())
-        })
-        .expect("infallible visitor");
-    assert_eq!(
-        records,
-        [
-            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
-            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec()),
-        ]
-    );
-    assert_eq!(arena.capacity(), capacity);
+    sorter.finish().items().try_for_each(|view| {
+        records.push((
+            view.name().to_vec(),
+            view.sequence().to_vec(),
+            view.quality().to_vec(),
+        ));
+        Ok::<(), Infallible>(())
+    })?;
+    Ok(records)
 }
 
 #[test]
@@ -43,9 +38,19 @@ fn dropping_unfinished_arena_sorter_allows_replacement_without_stale_records() {
     let capacity = arena.capacity();
     {
         let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-        sorter.push(&SeqRecord::new("old-long-name", "AAAA", "!!!!"));
+        sorter
+            .push(&SeqRecord::new("old-long-name", "AAAA", "!!!!"))
+            .expect("admit record");
     }
-    assert_replacement_batch(&mut arena, capacity);
+    let records = replacement_batch(&mut arena).expect("replacement batch");
+    assert_eq!(
+        records,
+        [
+            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
+            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec())
+        ]
+    );
+    assert_eq!(arena.capacity(), capacity);
 }
 
 #[test]
@@ -53,8 +58,12 @@ fn dropping_partial_arena_output_allows_replacement_without_stale_records() {
     let mut arena = SeqRecordArena::with_capacity(1024);
     let capacity = arena.capacity();
     let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-    sorter.push(&SeqRecord::new("old-a", "AAAA", "!!!!"));
-    sorter.push(&SeqRecord::new("old-b", "TT", "!!"));
+    sorter
+        .push(&SeqRecord::new("old-a", "AAAA", "!!!!"))
+        .expect("admit record");
+    sorter
+        .push(&SeqRecord::new("old-b", "TT", "!!"))
+        .expect("admit record");
     let mut output = sorter.finish();
     let first = output
         .next()
@@ -62,14 +71,22 @@ fn dropping_partial_arena_output_allows_replacement_without_stale_records() {
         .expect("infallible output");
     assert_eq!(first.name(), b"old-a");
     drop(output);
-    assert_replacement_batch(&mut arena, capacity);
+    let records = replacement_batch(&mut arena).expect("replacement batch");
+    assert_eq!(
+        records,
+        [
+            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
+            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec())
+        ]
+    );
+    assert_eq!(arena.capacity(), capacity);
 }
 
-struct PanicSort;
+struct PanicSort<F>(F);
 
-impl<T, C: Compare<T>> ChunkSorter<T, C> for PanicSort {
+impl<T, C: Compare<T>, F: Fn()> ChunkSorter<T, C> for PanicSort<F> {
     fn sort(&self, _: &mut [T], _: &C) {
-        panic!("injected arena sort panic");
+        (self.0)();
     }
 }
 
@@ -80,14 +97,24 @@ fn arena_sort_panic_allows_replacement_and_retains_byte_capacity() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut sorter = Builder::new()
             .sort_by_name()
-            .chunk_sort(PanicSort)
+            .chunk_sort(PanicSort(|| panic!("injected arena sort panic")))
             .arena(&mut arena)
             .build();
-        sorter.push(&SeqRecord::new("old-long-name", "AAAA", "!!!!"));
+        sorter
+            .push(&SeqRecord::new("old-long-name", "AAAA", "!!!!"))
+            .expect("admit record");
         drop(sorter.finish());
     }));
     assert!(result.is_err());
-    assert_replacement_batch(&mut arena, capacity);
+    let records = replacement_batch(&mut arena).expect("replacement batch");
+    assert_eq!(
+        records,
+        [
+            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
+            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec())
+        ]
+    );
+    assert_eq!(arena.capacity(), capacity);
 }
 
 #[test]
@@ -97,8 +124,12 @@ fn arena_visitor_panic_allows_replacement_and_retains_byte_capacity() {
     let calls = Cell::new(0);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-        sorter.push(&SeqRecord::new("old-a", "AAAA", "!!!!"));
-        sorter.push(&SeqRecord::new("old-b", "TT", "!!"));
+        sorter
+            .push(&SeqRecord::new("old-a", "AAAA", "!!!!"))
+            .expect("admit record");
+        sorter
+            .push(&SeqRecord::new("old-b", "TT", "!!"))
+            .expect("admit record");
         let _ = sorter
             .finish()
             .items()
@@ -109,7 +140,15 @@ fn arena_visitor_panic_allows_replacement_and_retains_byte_capacity() {
     }));
     assert!(result.is_err());
     assert_eq!(calls.get(), 1);
-    assert_replacement_batch(&mut arena, capacity);
+    let records = replacement_batch(&mut arena).expect("replacement batch");
+    assert_eq!(
+        records,
+        [
+            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
+            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec())
+        ]
+    );
+    assert_eq!(arena.capacity(), capacity);
 }
 
 #[test]
@@ -117,7 +156,9 @@ fn copied_visitor_view_remains_readable_after_output_is_consumed() {
     let mut arena = SeqRecordArena::with_capacity(1024);
     let capacity = arena.capacity();
     let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-    sorter.push(&SeqRecord::new("old", "ACGT", "!?#$"));
+    sorter
+        .push(&SeqRecord::new("old", "ACGT", "!?#$"))
+        .expect("admit record");
     let mut escaped: Option<SeqRecordView<'_>> = None;
     sorter
         .finish()
@@ -132,5 +173,13 @@ fn copied_visitor_view_remains_readable_after_output_is_consumed() {
     assert_eq!(escaped.sequence(), b"ACGT");
     assert_eq!(escaped.quality(), b"!?#$");
     // Rebuilding is legal only once the escaped view's final use has ended.
-    assert_replacement_batch(&mut arena, capacity);
+    let records = replacement_batch(&mut arena).expect("replacement batch");
+    assert_eq!(
+        records,
+        [
+            (b"new-a".to_vec(), b"C".to_vec(), b"?".to_vec()),
+            (b"new-z".to_vec(), b"GG".to_vec(), b"!!".to_vec())
+        ]
+    );
+    assert_eq!(arena.capacity(), capacity);
 }

@@ -77,7 +77,7 @@ pub trait Compare<K: ?Sized> {
     where
         K: Sized,
     {
-        items.windows(2).all(|pair| self.le(&pair[0], &pair[1]))
+        items.is_sorted_by(|left, right| self.le(left, right))
     }
 }
 
@@ -233,7 +233,7 @@ pub struct WithOrd<T, C> {
 
 impl<T, C> WithOrd<T, C> {
     /// Wrap a value with a comparator.
-    pub fn new(value: T, cmp: C) -> Self {
+    pub const fn new(value: T, cmp: C) -> Self {
         Self { value, cmp }
     }
 
@@ -243,7 +243,7 @@ impl<T, C> WithOrd<T, C> {
     }
 
     /// Borrow the comparator.
-    pub fn comparator(&self) -> &C {
+    pub const fn comparator(&self) -> &C {
         &self.cmp
     }
 }

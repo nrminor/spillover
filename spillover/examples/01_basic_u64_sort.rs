@@ -1,3 +1,5 @@
+//! Sort integers using a simple binary spill codec.
+
 use std::io::{BufReader, BufWriter, Read, Write};
 
 use spillover::{
@@ -83,7 +85,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_stream = sorter.finish()?;
     let collected: Result<Vec<u64>, _> = output_stream.collect();
     let output = collected?;
-    assert_eq!(output, [1, 3, 7, 9, 42, 100]);
+    if output != [1, 3, 7, 9, 42, 100] {
+        return Err(format!("unexpected sorted values: {output:?}").into());
+    }
     println!("sorted values: {output:?}");
 
     Ok(())

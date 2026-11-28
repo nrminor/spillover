@@ -1,3 +1,5 @@
+//! Demonstrate quality tie-breaking across spilled runs.
+
 use spillover_bio::{Builder, DryIceCodec, SeqRecord};
 
 fn rec(name: &str, qual: &str) -> SeqRecord {

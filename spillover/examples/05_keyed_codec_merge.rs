@@ -1,3 +1,5 @@
+//! Persist sort keys in a codec for merging spilled runs.
+
 use std::{
     cmp::Ordering,
     io::{BufReader, BufWriter, Read, Write},
@@ -20,13 +22,13 @@ struct Writer<W: Write> {
     inner: BufWriter<W>,
 }
 
-impl<W: Write> KeyedCodecWriter<u64, u8> for Writer<W> {
+impl<W: Write> KeyedCodecWriter<u64, u64> for Writer<W> {
     type Error = std::io::Error;
 
-    fn write_keyed(&mut self, entry: spillover::key::Keyed<&u64, &u8>) -> Result<(), Self::Error> {
+    fn write_keyed(&mut self, entry: spillover::key::Keyed<&u64, &u64>) -> Result<(), Self::Error> {
         let item = *entry.item();
         let key = *entry.stored_key();
-        self.inner.write_all(&[*key])?;
+        self.inner.write_all(&key.to_le_bytes())?;
         self.inner.write_all(&item.to_le_bytes())
     }
 
@@ -37,7 +39,7 @@ impl<W: Write> KeyedCodecWriter<u64, u8> for Writer<W> {
 
 struct Reader<R: Read> {
     inner: BufReader<R>,
-    current_key: Option<u8>,
+    current_key: Option<u64>,
     current: Option<u64>,
 }
 
@@ -46,17 +48,18 @@ impl<R: Read> CodecCursor for Reader<R> {
     type Record = u64;
 
     fn advance(&mut self) -> Result<bool, Self::Error> {
-        let mut key = [0_u8; 1];
-        match self.inner.read(&mut key) {
+        let mut key = [0_u8; 8];
+        match self.inner.read(&mut key[..1]) {
             Ok(0) => {
                 self.current_key = None;
                 self.current = None;
                 Ok(false)
             }
             Ok(_) => {
+                self.inner.read_exact(&mut key[1..])?;
                 let mut bytes = [0_u8; 8];
                 self.inner.read_exact(&mut bytes)?;
-                self.current_key = Some(key[0]);
+                self.current_key = Some(u64::from_le_bytes(key));
                 self.current = Some(u64::from_le_bytes(bytes));
                 Ok(true)
             }
@@ -64,12 +67,11 @@ impl<R: Read> CodecCursor for Reader<R> {
         }
     }
 
-    fn with_current<T>(&mut self, f: impl FnOnce(&Self::Record) -> T) -> Result<T, Self::Error> {
-        let record = self
-            .current
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("current called before advance"))?;
-        Ok(f(record))
+    fn with_current<T>(
+        &mut self,
+        f: impl FnOnce(&Self::Record) -> T,
+    ) -> Result<Option<T>, Self::Error> {
+        Ok(self.current.as_ref().map(f))
     }
 }
 
@@ -81,14 +83,9 @@ impl<R: Read> TakeOwned for Reader<R> {
     }
 }
 
-impl<R: Read> KeyedCodecCursor<u8> for Reader<R> {
-    fn current_key(&self) -> Result<u8, Self::Error> {
-        self.current_key.ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "current_key called before advance",
-            )
-        })
+impl<R: Read> KeyedCodecCursor<u64> for Reader<R> {
+    fn current_key(&self) -> Result<Option<u64>, Self::Error> {
+        Ok(self.current_key)
     }
 }
 
@@ -106,7 +103,7 @@ impl Codec for DecadeKeyedCodec {
 }
 
 impl KeyedCodec for DecadeKeyedCodec {
-    type Key = u8;
+    type Key = u64;
     type KeyedCursor<R: Read> = Reader<R>;
 
     fn keyed_cursor<R: Read>(&self, source: R) -> Result<Self::KeyedCursor<R>, Self::Error> {
@@ -135,7 +132,7 @@ impl Compare<u64> for DecadeOrder {
 }
 
 impl KeyedOrder for DecadeOrder {
-    type StoredKey = u8;
+    type StoredKey = u64;
 
     fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
         left.cmp(right)
@@ -144,7 +141,7 @@ impl KeyedOrder for DecadeOrder {
 
 impl DeriveKey<u64> for DecadeOrder {
     fn derive_key(&self, item: &u64) -> Self::StoredKey {
-        u8::try_from(*item / 10).expect("example values fit in u8 decade key")
+        *item / 10
     }
 }
 
@@ -162,7 +159,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_stream = sorter.finish()?;
     let collected: Result<Vec<u64>, _> = output_stream.collect();
     let output = collected?;
-    assert_eq!(output, [11, 12, 18, 19, 25, 26]);
+    if output != [11, 12, 18, 19, 25, 26] {
+        return Err(format!("unexpected keyed merge output: {output:?}").into());
+    }
     println!("keyed merge output: {output:?}");
 
     Ok(())

@@ -1,3 +1,5 @@
+//! Remove adjacent duplicates during an external integer sort.
+
 use std::io::{BufReader, BufWriter, Read, Write};
 
 use spillover::{
@@ -84,7 +86,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_stream = sorter.finish()?;
     let collected: Result<Vec<u64>, _> = output_stream.collect();
     let output = collected?;
-    assert_eq!(output, [1, 2, 3, 4]);
+    if output != [1, 2, 3, 4] {
+        return Err(format!("unexpected deduplicated output: {output:?}").into());
+    }
     println!("deduplicated sorted values: {output:?}");
 
     Ok(())

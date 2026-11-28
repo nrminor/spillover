@@ -1,3 +1,5 @@
+//! Exercise deduplication policies across in-memory and spilled runs.
+
 use std::{
     cell::{Cell, RefCell},
     convert::Infallible,
@@ -10,13 +12,24 @@ use spillover::{
     sorter::VisitSortedItems,
 };
 
-#[derive(Default)]
 struct Observed {
-    captures: Cell<usize>,
-    installations: Cell<usize>,
-    matches: Cell<usize>,
-    updates: Cell<usize>,
+    captures: Cell<Option<usize>>,
+    installations: Cell<Option<usize>>,
+    matches: Cell<Option<usize>>,
+    updates: Cell<Option<usize>>,
     storage: RefCell<Vec<(*const u8, usize)>>,
+}
+
+impl Default for Observed {
+    fn default() -> Self {
+        Self {
+            captures: Cell::new(Some(0)),
+            installations: Cell::new(Some(0)),
+            matches: Cell::new(Some(0)),
+            updates: Cell::new(Some(0)),
+            storage: RefCell::default(),
+        }
+    }
 }
 
 struct Bytes<'a> {
@@ -28,19 +41,32 @@ impl<R: AsRef<[u8]> + ?Sized> AdjacentDeduplicator<R> for Bytes<'_> {
     type Representative = Vec<u8>;
 
     fn matches(&self, record: &R) -> bool {
-        self.observed.matches.set(self.observed.matches.get() + 1);
+        self.observed.matches.set(
+            self.observed
+                .matches
+                .get()
+                .and_then(|count| count.checked_add(1)),
+        );
         self.previous.as_deref() == Some(record.as_ref())
     }
 
     fn capture(&self, record: &R) -> Vec<u8> {
-        self.observed.captures.set(self.observed.captures.get() + 1);
+        self.observed.captures.set(
+            self.observed
+                .captures
+                .get()
+                .and_then(|count| count.checked_add(1)),
+        );
         record.as_ref().to_vec()
     }
 
     fn replace(&mut self, representative: Vec<u8>) {
-        self.observed
-            .installations
-            .set(self.observed.installations.get() + 1);
+        self.observed.installations.set(
+            self.observed
+                .installations
+                .get()
+                .and_then(|count| count.checked_add(1)),
+        );
         self.observed
             .storage
             .borrow_mut()
@@ -49,7 +75,12 @@ impl<R: AsRef<[u8]> + ?Sized> AdjacentDeduplicator<R> for Bytes<'_> {
     }
 
     fn update(&mut self, record: &R) {
-        self.observed.updates.set(self.observed.updates.get() + 1);
+        self.observed.updates.set(
+            self.observed
+                .updates
+                .get()
+                .and_then(|count| count.checked_add(1)),
+        );
         let previous = self.previous.get_or_insert_with(Vec::new);
         previous.clear();
         previous.extend_from_slice(record.as_ref());
@@ -64,7 +95,7 @@ struct Source(std::vec::IntoIter<Option<Result<Vec<u8>, &'static str>>>);
 
 struct CountingSource<'a> {
     source: Source,
-    visits: &'a Cell<usize>,
+    visits: &'a Cell<Option<usize>>,
 }
 
 impl VisitSortedItems for CountingSource<'_> {
@@ -75,7 +106,8 @@ impl VisitSortedItems for CountingSource<'_> {
         F: FnMut(&[u8]) -> Result<(), E>,
     {
         self.source.visit_items(|record| {
-            self.visits.set(self.visits.get() + 1);
+            self.visits
+                .set(self.visits.get().and_then(|count| count.checked_add(1)));
             sink(record)
         })
     }
@@ -143,21 +175,6 @@ impl AdjacentDeduplicator<[u8]> for BorrowedAlgorithm {
     }
 }
 
-struct PanicAlgorithm;
-
-impl AdjacentDeduplicator<Vec<u8>> for PanicAlgorithm {
-    type Representative = ();
-    fn matches(&self, _: &Vec<u8>) -> bool {
-        panic!("disabled callback")
-    }
-    fn capture(&self, _: &Vec<u8>) {
-        panic!("disabled callback")
-    }
-    fn replace(&mut self, (): ()) {
-        panic!("disabled callback")
-    }
-}
-
 struct Trace<'a> {
     events: &'a RefCell<Vec<&'static str>>,
     previous: Option<Vec<u8>>,
@@ -204,7 +221,7 @@ impl AdjacentDeduplicator<i32> for Near {
     fn matches(&self, record: &i32) -> bool {
         self.previous
             .as_ref()
-            .is_some_and(|previous| (previous.0 - record).abs() <= 1)
+            .is_some_and(|previous| previous.0.abs_diff(*record) <= 1)
     }
     fn capture(&self, record: &i32) -> Token {
         Token(*record)
@@ -230,10 +247,10 @@ fn first_install_then_reuse_across_owned_and_borrowed_delivery() {
     ];
     let mut output = Deduplicated::new(Source(events.into_iter()), Some(algorithm));
     assert_eq!(output.next(), Some(Ok(vec![1; 8])));
-    assert_eq!(observed.captures.get(), 1);
-    assert_eq!(observed.installations.get(), 1);
-    assert_eq!(observed.matches.get(), 0);
-    assert_eq!(observed.updates.get(), 0);
+    assert_eq!(observed.captures.get(), Some(1));
+    assert_eq!(observed.installations.get(), Some(1));
+    assert_eq!(observed.matches.get(), Some(0));
+    assert_eq!(observed.updates.get(), Some(0));
     let mut remaining = Vec::new();
     output
         .visit_items(|record| {
@@ -242,8 +259,8 @@ fn first_install_then_reuse_across_owned_and_borrowed_delivery() {
         })
         .expect("borrowed traversal");
     assert_eq!(remaining, [vec![2; 4]]);
-    assert_eq!(observed.matches.get(), 2);
-    assert_eq!(observed.updates.get(), 1);
+    assert_eq!(observed.matches.get(), Some(2));
+    assert_eq!(observed.updates.get(), Some(1));
     let storage = observed.storage.borrow();
     assert_ne!(storage[0].0, old_pointer);
     assert_eq!(storage[0], storage[1]);
@@ -258,11 +275,11 @@ fn preseed_cannot_reject_first_and_direct_update_can_initialize() {
     };
     algorithm.update(&[7_u8][..]);
     assert_eq!(algorithm.previous.as_deref(), Some(&[7][..]));
-    let source = [Ok::<_, Infallible>(vec![7])].into_iter();
+    let source = std::iter::once(Ok::<_, Infallible>(vec![7]));
     let records = Deduplicated::new(source, Some(algorithm)).collect::<Result<Vec<_>, _>>();
     assert_eq!(records.expect("infallible"), [vec![7]]);
-    assert_eq!(observed.captures.get(), 1);
-    assert_eq!(observed.matches.get(), 0);
+    assert_eq!(observed.captures.get(), Some(1));
+    assert_eq!(observed.matches.get(), Some(0));
 }
 
 #[test]
@@ -357,7 +374,7 @@ fn runtime_disabled_actual_algorithm_forwards_every_event() {
         None,
         Some(Ok(vec![2])),
     ];
-    let mut output = Deduplicated::new(Source(events.into_iter()), None::<PanicAlgorithm>);
+    let mut output = Deduplicated::new(Source(events.into_iter()), None::<Trace<'_>>);
     assert_eq!(output.next(), Some(Ok(vec![1])));
     assert_eq!(output.next(), Some(Ok(vec![1])));
     assert_eq!(output.next(), Some(Err("read")));
@@ -424,7 +441,7 @@ fn sink_error_stops_source_visits_immediately() {
         observed: &observed,
     };
     let events = vec![Some(Ok(vec![1])), Some(Ok(vec![2])), Some(Ok(vec![3]))];
-    let visits = Cell::new(0);
+    let visits = Cell::new(Some(0));
     let source = CountingSource {
         source: Source(events.into_iter()),
         visits: &visits,
@@ -432,8 +449,8 @@ fn sink_error_stops_source_visits_immediately() {
     let output = Deduplicated::new(source, Some(algorithm));
     let result = output.visit_items(|_| Err::<(), _>("stop"));
     assert!(matches!(result, Err(SortedItemsError::Sink("stop"))));
-    assert_eq!(visits.get(), 1);
-    assert_eq!(observed.matches.get(), 0);
+    assert_eq!(visits.get(), Some(1));
+    assert_eq!(observed.matches.get(), Some(0));
 }
 
 mod proptests {
@@ -465,7 +482,7 @@ mod proptests {
             let owned_count = accepted_prefix.len();
             let last = *accepted_prefix.last()
                 .expect("the nonempty input prefix must retain its first record before traversal switches");
-            let different = (last + 1) % 4;
+            let different = last.checked_add(1).expect("fixture byte is below four") % 4;
             let input = {
                 let mut records = prefix;
                 records.extend([last, different, last]);
@@ -482,9 +499,10 @@ mod proptests {
                 previous: Some(vec![seed]),
                 observed: &observed,
             };
-            let events = input.iter()
-                .map(|&value| Some(Ok(vec![value])))
-                .collect::<Vec<_>>();
+            let mut events = Vec::new();
+            for &value in &input {
+                events.push(Some(Ok(vec![value])));
+            }
             let source = Source(events.into_iter());
             let mut output = Deduplicated::new(source, Some(algorithm));
             let mut actual = Vec::new();
@@ -505,10 +523,12 @@ mod proptests {
             });
 
             prop_assert_eq!(actual, expected, "owned prefix count {}, followed by borrowed remainder", owned_count);
-            prop_assert_eq!(observed.captures.get(), 1, "owned prefix count {}", owned_count);
-            prop_assert_eq!(observed.installations.get(), 1, "owned prefix count {}", owned_count);
-            prop_assert_eq!(observed.matches.get(), input.len() - 1, "owned prefix count {}", owned_count);
-            prop_assert_eq!(observed.updates.get(), owned_count + 1, "owned prefix count {}", owned_count);
+            prop_assert_eq!(observed.captures.get(), Some(1), "owned prefix count {}", owned_count);
+            prop_assert_eq!(observed.installations.get(), Some(1), "owned prefix count {}", owned_count);
+            let expected_matches = input.len().checked_sub(1).expect("nonempty fixture");
+            let expected_updates = owned_count.checked_add(1).expect("fixture count fits");
+            prop_assert_eq!(observed.matches.get(), Some(expected_matches), "owned prefix count {}", owned_count);
+            prop_assert_eq!(observed.updates.get(), Some(expected_updates), "owned prefix count {}", owned_count);
         }
 
         #[test]
@@ -517,14 +537,16 @@ mod proptests {
             tail in proptest::collection::vec(-20i32..20, 0..12),
         ) {
             let input = {
-                let mut records = vec![start, start + 1, start + 2];
+                let next = start.checked_add(1).expect("fixture start is bounded");
+                let following = start.checked_add(2).expect("fixture start is bounded");
+                let mut records = vec![start, next, following];
                 records.extend(tail);
                 records
             };
             let expected = {
                 let mut accepted = Vec::new();
                 for &record in &input {
-                    if accepted.last().is_none_or(|previous: &i32| (previous - record).abs() > 1) {
+                    if accepted.last().is_none_or(|previous: &i32| previous.abs_diff(record) > 1) {
                         accepted.push(record);
                     }
                 }

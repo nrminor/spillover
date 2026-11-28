@@ -17,7 +17,7 @@ use std::alloc::Layout;
 use dryice::SeqRecordLike;
 use get_size2::GetSize;
 use spillover::sorter::{
-    Buffer, BufferMemory, ChunkBuffer, EstimateBufferMemory, ProjectBufferMemory,
+    Buffer, BufferError, BufferMemory, ChunkBuffer, EstimateBufferMemory, StageInput,
 };
 
 /// Two caller-supplied mates kept together in R1, R2 order.
@@ -32,19 +32,19 @@ pub struct ReadPair<R> {
 impl<R> ReadPair<R> {
     /// Assemble two mates without validation.
     #[must_use]
-    pub fn from_mates(r1: R, r2: R) -> Self {
+    pub const fn from_mates(r1: R, r2: R) -> Self {
         Self { r1, r2 }
     }
 
     /// Borrow the first mate.
     #[must_use]
-    pub fn r1(&self) -> &R {
+    pub const fn r1(&self) -> &R {
         &self.r1
     }
 
     /// Borrow the second mate.
     #[must_use]
-    pub fn r2(&self) -> &R {
+    pub const fn r2(&self) -> &R {
         &self.r2
     }
 
@@ -120,7 +120,7 @@ pub struct SeqRecordView<'a> {
 impl<'a> SeqRecordView<'a> {
     /// Create a borrowed record view.
     #[must_use]
-    pub fn new(name: &'a [u8], sequence: &'a [u8], quality: &'a [u8]) -> Self {
+    pub const fn new(name: &'a [u8], sequence: &'a [u8], quality: &'a [u8]) -> Self {
         Self {
             name,
             sequence,
@@ -130,19 +130,19 @@ impl<'a> SeqRecordView<'a> {
 
     /// The record name/identifier.
     #[must_use]
-    pub fn name(&self) -> &'a [u8] {
+    pub const fn name(&self) -> &'a [u8] {
         self.name
     }
 
     /// The nucleotide sequence.
     #[must_use]
-    pub fn sequence(&self) -> &'a [u8] {
+    pub const fn sequence(&self) -> &'a [u8] {
         self.sequence
     }
 
     /// The quality scores.
     #[must_use]
-    pub fn quality(&self) -> &'a [u8] {
+    pub const fn quality(&self) -> &'a [u8] {
         self.quality
     }
 }
@@ -179,6 +179,11 @@ struct ArenaRecord {
     quality_len: usize,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_METADATA_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn growth_target<T>(items: &Vec<T>, required: usize) -> Option<usize> {
     let layout = Layout::array::<T>(required).ok()?;
     let capacity = items.capacity();
@@ -208,12 +213,22 @@ impl SeqRecord {
 
     /// Create a new record by copying borrowed field slices into one
     /// contiguous backing allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the combined field lengths exceed `usize::MAX` or the
+    /// resulting allocation cannot be made.
     #[must_use]
     pub fn from_slices(name: &[u8], sequence: &[u8], quality: &[u8]) -> Self {
         let name_len = name.len();
         let sequence_len = sequence.len();
 
-        let mut bytes = Vec::with_capacity(name.len() + sequence.len() + quality.len());
+        // Three independently borrowed slices can have a combined length that
+        // does not fit in one allocation.
+        #[allow(clippy::expect_used)]
+        let total_len = checked_payload_len(0, name_len, sequence_len, quality.len())
+            .expect("combined record field lengths must fit in usize");
+        let mut bytes = Vec::with_capacity(total_len);
         bytes.extend_from_slice(name);
         bytes.extend_from_slice(sequence);
         bytes.extend_from_slice(quality);
@@ -228,22 +243,25 @@ impl SeqRecord {
     /// The record name/identifier.
     #[must_use]
     pub fn name(&self) -> &[u8] {
-        &self.bytes[..self.name_len]
+        // Successful construction appends each complete field in this order.
+        let (name, _) = self.bytes.split_at(self.name_len);
+        name
     }
 
     /// The nucleotide sequence.
     #[must_use]
     pub fn sequence(&self) -> &[u8] {
-        let start = self.name_len;
-        let end = start + self.sequence_len;
-        &self.bytes[start..end]
+        let (_, rest) = self.bytes.split_at(self.name_len);
+        let (sequence, _) = rest.split_at(self.sequence_len);
+        sequence
     }
 
     /// The quality scores.
     #[must_use]
     pub fn quality(&self) -> &[u8] {
-        let start = self.name_len + self.sequence_len;
-        &self.bytes[start..]
+        let (_, rest) = self.bytes.split_at(self.name_len);
+        let (_, quality) = rest.split_at(self.sequence_len);
+        quality
     }
 
     /// Borrow this record as a [`SeqRecordView`].
@@ -271,76 +289,80 @@ impl SeqRecordArena {
 
     /// Number of record bytes currently stored in the arena.
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.bytes.len()
     }
 
     /// Current byte capacity retained by the arena.
     #[must_use]
-    pub fn capacity(&self) -> usize {
+    pub const fn capacity(&self) -> usize {
         self.bytes.capacity()
     }
 
     /// Whether the arena currently stores no record bytes.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    pub(crate) fn store<R: SeqRecordParts + ?Sized>(&mut self, record: &R) {
+    fn admit_captured(
+        &mut self,
+        name: &[u8],
+        sequence: &[u8],
+        quality: &[u8],
+    ) -> Result<(), BufferError> {
         let start = self.bytes.len();
-        let name = record.name();
-        let sequence = record.sequence();
-        let quality = record.quality();
-        let name_len = name.len();
-        let sequence_len = sequence.len();
-        let quality_len = quality.len();
-        let payload_len = start
-            .checked_add(name_len)
-            .and_then(|len| len.checked_add(sequence_len))
-            .and_then(|len| len.checked_add(quality_len))
-            .expect("capacity overflow");
+        let payload_len = checked_payload_len(start, name.len(), sequence.len(), quality.len())?;
         let item_count = self
             .records
             .len()
             .checked_add(1)
-            .expect("capacity overflow");
-        let payload_target = growth_target(&self.bytes, payload_len).expect("capacity overflow");
-        let metadata_target = growth_target(&self.records, item_count).expect("capacity overflow");
-
+            .ok_or(BufferError::CapacityOverflow)?;
+        let payload_target =
+            growth_target(&self.bytes, payload_len).ok_or(BufferError::CapacityOverflow)?;
+        let metadata_target =
+            growth_target(&self.records, item_count).ok_or(BufferError::CapacityOverflow)?;
         if payload_target > self.bytes.capacity() {
-            self.bytes.reserve_exact(payload_target - self.bytes.len());
+            let additional = payload_target
+                .checked_sub(start)
+                .ok_or(BufferError::CapacityOverflow)?;
+            self.bytes
+                .try_reserve_exact(additional)
+                .map_err(BufferError::Reserve)?;
+        }
+        if metadata_target > self.records.capacity() {
+            let additional = metadata_target
+                .checked_sub(self.records.len())
+                .ok_or(BufferError::CapacityOverflow)?;
+            #[cfg(test)]
+            if FAIL_METADATA_RESERVATION.with(|fail| fail.replace(false)) {
+                return Err(BufferError::CapacityOverflow);
+            }
+            self.records
+                .try_reserve_exact(additional)
+                .map_err(BufferError::Reserve)?;
         }
         self.bytes.extend_from_slice(name);
         self.bytes.extend_from_slice(sequence);
         self.bytes.extend_from_slice(quality);
-
-        if metadata_target > self.records.capacity() {
-            self.records
-                .reserve_exact(metadata_target - self.records.len());
-        }
-
         self.records.push(ArenaRecord {
             start,
-            name_len,
-            sequence_len,
-            quality_len,
+            name_len: name.len(),
+            sequence_len: sequence.len(),
+            quality_len: quality.len(),
         });
+        Ok(())
     }
 
     pub(crate) fn views(&self) -> Vec<SeqRecordView<'_>> {
         let mut views = Vec::with_capacity(self.records.len());
         views.extend(self.records.iter().map(|record| {
-            let name_start = record.start;
-            let sequence_start = name_start + record.name_len;
-            let quality_start = sequence_start + record.sequence_len;
-            let end = quality_start + record.quality_len;
-
-            SeqRecordView::new(
-                &self.bytes[name_start..sequence_start],
-                &self.bytes[sequence_start..quality_start],
-                &self.bytes[quality_start..end],
-            )
+            // Admission checks the complete length before appending these fields.
+            let (_, rest) = self.bytes.split_at(record.start);
+            let (name, rest) = rest.split_at(record.name_len);
+            let (sequence, rest) = rest.split_at(record.sequence_len);
+            let (quality, _) = rest.split_at(record.quality_len);
+            SeqRecordView::new(name, sequence, quality)
         }));
         views
     }
@@ -365,7 +387,12 @@ impl SeqRecordArena {
             } else {
                 metadata_after
             };
-            let metadata_phase = payload_bytes.checked_add(metadata_storage)?;
+            let payload_during_metadata = if payload_target > self.bytes.capacity() {
+                payload_target
+            } else {
+                payload_bytes
+            };
+            let metadata_phase = payload_during_metadata.checked_add(metadata_storage)?;
             let insertion_peak_bytes = payload_phase.max(metadata_phase);
             let view_bytes = Layout::array::<SeqRecordView<'_>>(item_count).ok()?.size();
             let spill_peak_bytes = payload_bytes
@@ -385,6 +412,41 @@ impl SeqRecordArena {
     }
 }
 
+fn checked_payload_len(
+    start: usize,
+    name: usize,
+    sequence: usize,
+    quality: usize,
+) -> Result<usize, BufferError> {
+    start
+        .checked_add(name)
+        .and_then(|length| length.checked_add(sequence))
+        .and_then(|length| length.checked_add(quality))
+        .ok_or(BufferError::CapacityOverflow)
+}
+
+impl<R: SeqRecordParts + ?Sized> StageInput<&R> for SeqRecordArena {
+    type Error = BufferError;
+    type Projection = BufferMemory;
+
+    fn insert<E, F, Output>(&mut self, record: &R, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+    {
+        let name = record.name();
+        let sequence = record.sequence();
+        let quality = record.quality();
+        let payload =
+            checked_payload_len(self.bytes.len(), name.len(), sequence.len(), quality.len()).ok();
+        let count = self.records.len().saturating_add(1);
+        let projection = self.memory_for_lengths(payload, count);
+        let output = before(self, projection)?;
+        self.admit_captured(name, sequence, quality)?;
+        Ok(output)
+    }
+}
+
 impl Buffer for SeqRecordArena {
     fn len(&self) -> usize {
         self.records.len()
@@ -394,27 +456,6 @@ impl Buffer for SeqRecordArena {
 impl EstimateBufferMemory for SeqRecordArena {
     fn memory(&self) -> BufferMemory {
         self.memory_for_lengths(Some(self.bytes.len()), self.records.len())
-    }
-}
-
-impl<R: SeqRecordParts + ?Sized> ProjectBufferMemory<&R> for SeqRecordArena {
-    fn memory_after(&self, record: &&R) -> BufferMemory {
-        let payload_bytes = self
-            .bytes
-            .len()
-            .checked_add(record.name().len())
-            .and_then(|bytes| bytes.checked_add(record.sequence().len()))
-            .and_then(|bytes| bytes.checked_add(record.quality().len()));
-        let item_count = self.records.len().saturating_add(1);
-        self.memory_for_lengths(payload_bytes, item_count)
-    }
-}
-
-impl<'input, R: SeqRecordParts + ?Sized> Extend<&'input R> for SeqRecordArena {
-    fn extend<I: IntoIterator<Item = &'input R>>(&mut self, inputs: I) {
-        for record in inputs {
-            self.store(record);
-        }
     }
 }
 
@@ -510,13 +551,86 @@ impl TryFrom<SeqRecord> for dryice::SeqRecord {
     /// Returns [`dryice::DryIceError::MismatchedSequenceAndQualityLengths`] when
     /// sequence and quality lengths differ.
     fn try_from(record: SeqRecord) -> Result<Self, Self::Error> {
-        dryice::SeqRecord::from_slices(record.name(), record.sequence(), record.quality())
+        Self::from_slices(record.name(), record.sequence(), record.quality())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CountedRecord {
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl SeqRecordParts for CountedRecord {
+        fn name(&self) -> &[u8] {
+            self.calls.set(self.calls.get().saturating_add(1));
+            b"n"
+        }
+
+        fn sequence(&self) -> &[u8] {
+            self.calls.set(self.calls.get().saturating_add(1));
+            b"AC"
+        }
+
+        fn quality(&self) -> &[u8] {
+            self.calls.set(self.calls.get().saturating_add(1));
+            b"!!"
+        }
+    }
+
+    #[test]
+    fn stage_arena_captures_once_before_clear_and_returns_output() {
+        let mut arena = SeqRecordArena::new();
+        let result: Result<(), BufferError> =
+            arena.insert(&SeqRecordView::new(b"old", b"a", b"!"), |_, _| Ok(()));
+        result.expect("admit old record");
+        let input = CountedRecord {
+            calls: std::cell::Cell::new(0),
+        };
+        let result: Result<usize, BufferError> = arena.insert(&input, |storage, projection| {
+            assert_eq!(projection.item_count(), 2);
+            storage.clear();
+            Ok(42)
+        });
+        assert_eq!(result.expect("admission succeeds"), 42);
+        assert_eq!(input.calls.get(), 3);
+        assert_eq!(arena.len(), 1);
+        let views = arena.views();
+        assert_eq!(views[0].name(), b"n");
+        assert_eq!(views[0].sequence(), b"AC");
+    }
+
+    #[test]
+    fn stage_arena_failure_boundaries_and_empty_payload() {
+        let mut arena = SeqRecordArena::new();
+        let empty = SeqRecordView::new(b"", b"", b"");
+        let failed: Result<(), BufferError> =
+            arena.insert(&empty, |_, _| Err(BufferError::CapacityOverflow));
+        assert!(failed.is_err());
+        assert_eq!(arena.bytes.capacity(), 0);
+        assert_eq!(arena.records.capacity(), 0);
+        FAIL_METADATA_RESERVATION.with(|fail| fail.set(true));
+        let input = SeqRecordView::new(b"abc", b"", b"");
+        let failed: Result<(), BufferError> = arena.insert(&input, |_, _| Ok(()));
+        assert!(failed.is_err());
+        assert!(arena.bytes.capacity() >= 3);
+        assert_eq!(arena.byte_len(), 0);
+        assert_eq!(arena.len(), 0);
+        let inserted: Result<(), BufferError> = arena.insert(&empty, |_, _| Ok(()));
+        inserted.expect("empty record is admitted");
+        assert_eq!(arena.len(), 1);
+        assert_eq!(arena.byte_len(), 0);
+        FAIL_METADATA_RESERVATION.with(|fail| fail.set(true));
+        let input = SeqRecordView::new(b"more bytes", b"", b"");
+        let failed: Result<(), BufferError> = arena.insert(&input, |_, _| Ok(()));
+        assert!(failed.is_err());
+        assert_eq!(arena.len(), 1);
+        assert_eq!(arena.byte_len(), 0);
+        assert_eq!(arena.views()[0], empty);
+        assert!(checked_payload_len(usize::MAX, 1, 0, 0).is_err());
+    }
 
     #[test]
     fn record_accessors() {
@@ -609,8 +723,12 @@ mod tests {
     fn arena_stores_records_and_returns_views() {
         let mut arena = SeqRecordArena::new();
 
-        arena.store(&SeqRecordView::new(b"r1", b"ACGT", b"!!!!"));
-        arena.store(&SeqRecordView::new(b"r2", b"TGCA", b"####"));
+        let first: Result<(), BufferError> =
+            arena.insert(&SeqRecordView::new(b"r1", b"ACGT", b"!!!!"), |_, _| Ok(()));
+        first.expect("admit first");
+        let second: Result<(), BufferError> =
+            arena.insert(&SeqRecordView::new(b"r2", b"TGCA", b"####"), |_, _| Ok(()));
+        second.expect("admit second");
 
         assert_eq!(arena.len(), 2);
         assert_eq!(arena.byte_len(), 20);
@@ -632,7 +750,11 @@ mod tests {
         let mut arena = SeqRecordArena::new();
         let mut sequence = b"ACGT".to_vec();
 
-        arena.store(&SeqRecordView::new(b"r1", &sequence, b"!!!!"));
+        let result: Result<(), BufferError> = arena.insert(
+            &SeqRecordView::new(b"r1", &sequence, b"!!!!"),
+            |_, _| Ok(()),
+        );
+        result.expect("admit record");
         sequence.copy_from_slice(b"TGCA");
 
         let views = arena.views();
@@ -644,7 +766,9 @@ mod tests {
         let mut arena = SeqRecordArena::with_capacity(128);
         let initial_capacity = arena.capacity();
 
-        arena.store(&SeqRecordView::new(b"r1", b"ACGT", b"!!!!"));
+        let result: Result<(), BufferError> =
+            arena.insert(&SeqRecordView::new(b"r1", b"ACGT", b"!!!!"), |_, _| Ok(()));
+        result.expect("admit record");
         arena.clear();
 
         assert!(arena.is_empty());

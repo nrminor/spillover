@@ -113,7 +113,7 @@ pub struct AdjacentDedup<F, T> {
 
 impl<F, T> AdjacentDedup<F, T> {
     /// Construct an initially empty predicate-based algorithm.
-    pub fn new(eq: F) -> Self {
+    pub const fn new(eq: F) -> Self {
         Self { eq, previous: None }
     }
 }
@@ -162,7 +162,7 @@ impl<S, D> Deduplicated<S, D> {
     ///
     /// A disabled adapter still needs a type for its algorithm. Use
     /// `Deduplicated<_, NoDedup>` when no particular algorithm type is needed.
-    pub fn new(source: S, algorithm: Option<D>) -> Self {
+    pub const fn new(source: S, algorithm: Option<D>) -> Self {
         Self {
             source,
             algorithm,
@@ -277,8 +277,8 @@ mod tests {
         assert_eq!(output.len(), 3);
         assert!(output[1].is_err());
         let source = [Ok::<_, Infallible>(1), Ok(2), Ok(3)].into_iter();
-        let output: Vec<_> = Deduplicated::<_, NoDedup>::new(source, None).collect();
-        assert_eq!(output.len(), 3);
+        let count = Deduplicated::<_, NoDedup>::new(source, None).count();
+        assert_eq!(count, 3);
     }
 
     #[test]

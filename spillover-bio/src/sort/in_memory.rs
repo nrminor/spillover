@@ -13,7 +13,7 @@
 //! Builder::new().sort_by_name().sort_slice(&mut reads);
 //! assert_eq!(reads[0].name(), b"a");
 //! let mut sorter = Builder::new().sort_by_name().build_from(reads);
-//! sorter.push(SeqRecord::new("c", "G", "!"));
+//! sorter.push(SeqRecord::new("c", "G", "!")).unwrap();
 //! let output: Vec<_> = sorter.finish().collect::<Result<_, _>>().unwrap();
 //! assert_eq!(output.len(), 3);
 //! ```
@@ -39,7 +39,7 @@
 //! use spillover_bio::{InMemoryBuilder as Builder, SeqRecord, SeqRecordArena};
 //! let mut arena = SeqRecordArena::new();
 //! let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-//! sorter.push(&SeqRecord::new("a", "A", "!"));
+//! sorter.push(&SeqRecord::new("a", "A", "!")).unwrap();
 //! let mut owned = Vec::new();
 //! sorter.finish().items().try_for_each(|view| {
 //!     owned.push(SeqRecord::from_slices(view.name(), view.sequence(), view.quality()));
@@ -55,7 +55,7 @@
 //! use spillover_bio::{InMemoryBuilder as Builder, SeqRecord, SeqRecordArena};
 //! let mut arena = SeqRecordArena::new();
 //! let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-//! sorter.push(&SeqRecord::new("a", "A", "!"));
+//! sorter.push(&SeqRecord::new("a", "A", "!")).unwrap();
 //! let mut output = sorter.finish();
 //! let view = output.next().unwrap().unwrap();
 //! drop(output);
@@ -70,7 +70,7 @@
 //! use spillover_bio::{InMemoryBuilder as Builder, SeqRecord, SeqRecordArena};
 //! let mut arena = SeqRecordArena::new();
 //! let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-//! sorter.push(&SeqRecord::new("a", "A", "!"));
+//! sorter.push(&SeqRecord::new("a", "A", "!")).unwrap();
 //! let mut escaped = None;
 //! sorter.finish().items().try_for_each(|view| {
 //!     escaped = Some(*view);
@@ -144,7 +144,7 @@ pub struct Builder<O = (), D = NoDedup, CS = Sequential, S = OwnedStorage> {
 impl Builder {
     /// Start a new memory-only configuration.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             core: core::Builder::new(),
             storage: OwnedStorage,

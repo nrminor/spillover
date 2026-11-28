@@ -17,21 +17,45 @@
 
 use dryice::{DryIceError, RecordKey};
 
+const fn decimal_digit(n: usize) -> u8 {
+    match n % 10 {
+        0 => b'0',
+        1 => b'1',
+        2 => b'2',
+        3 => b'3',
+        4 => b'4',
+        5 => b'5',
+        6 => b'6',
+        7 => b'7',
+        8 => b'8',
+        _ => b'9',
+    }
+}
+
 /// Build a stable 16-byte type tag encoding the key width.
 ///
 /// The tag format is `spill:seq2b:NNNN` where NNNN is the
 /// zero-padded decimal width in bytes. Key widths above 9999
 /// are not supported (and would be pathological).
-#[allow(clippy::cast_possible_truncation)]
 const fn make_tag(n: usize) -> [u8; 16] {
-    // Truncation is safe: we're extracting decimal digits (0-9),
-    // which always fit in u8.
-    let mut tag = *b"spill:seq2b:0000";
-    tag[12] = b'0' + ((n / 1000) % 10) as u8;
-    tag[13] = b'0' + ((n / 100) % 10) as u8;
-    tag[14] = b'0' + ((n / 10) % 10) as u8;
-    tag[15] = b'0' + (n % 10) as u8;
-    tag
+    [
+        b's',
+        b'p',
+        b'i',
+        b'l',
+        b'l',
+        b':',
+        b's',
+        b'e',
+        b'q',
+        b'2',
+        b'b',
+        b':',
+        decimal_digit(n / 1000),
+        decimal_digit(n / 100),
+        decimal_digit(n / 10),
+        decimal_digit(n),
+    ]
 }
 
 /// A fixed-width 2-bit-packed sequence key for merge acceleration.
@@ -49,12 +73,28 @@ const fn make_tag(n: usize) -> [u8; 16] {
 /// refines equal keys with full sequence and quality comparisons; use
 /// [`Builder::sort_by_sequence_exact`](crate::sort::Builder::sort_by_sequence_exact)
 /// for exact raw-byte ordering.
+///
+/// Supported widths are 0 through 9999 bytes. Operations and associated
+/// constants validate this bound at compile time when instantiated. The public
+/// tuple field permits constructing a value with another width directly, and a
+/// type alias alone does not instantiate these checks.
+///
+/// ```compile_fail
+/// use dryice::RecordKey;
+/// use spillover_bio::key::PackedSequenceKey;
+/// const INVALID: u16 = <PackedSequenceKey<10000> as RecordKey>::WIDTH;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackedSequenceKey<const N: usize>(pub [u8; N]);
 
 impl<const N: usize> PackedSequenceKey<N> {
+    const VALID_WIDTH: () = assert!(N <= 9999, "packed sequence key width exceeds 9999");
+
     /// The number of nucleotide bases this key can represent.
-    pub const BASES: usize = N * 4;
+    pub const BASES: usize = {
+        let () = Self::VALID_WIDTH;
+        N * 4
+    };
 
     /// Pack the first [`BASES`](Self::BASES) bases of a sequence
     /// into a key. Bases beyond the key's capacity are truncated.
@@ -66,39 +106,46 @@ impl<const N: usize> PackedSequenceKey<N> {
     /// record payload for tiebreaking.
     #[must_use]
     pub fn from_sequence(sequence: &[u8]) -> Self {
+        let () = Self::VALID_WIDTH;
         let mut key = [0u8; N];
-        let bases_to_pack = sequence.len().min(Self::BASES);
-
-        for (i, &base) in sequence[..bases_to_pack].iter().enumerate() {
-            let bits = match base {
-                b'C' | b'c' => 0b01,
-                b'G' | b'g' => 0b10,
-                b'T' | b't' => 0b11,
-                // A and all ambiguous bases map to 0b00
-                _ => 0b00,
-            };
-            let byte_idx = i / 4;
-            let bit_offset = 6 - (i % 4) * 2;
-            key[byte_idx] |= bits << bit_offset;
+        for (byte, bases) in key.iter_mut().zip(sequence.chunks(4)) {
+            for (&base, shift) in bases.iter().zip([6, 4, 2, 0]) {
+                let bits = match base {
+                    b'C' | b'c' => 0b01,
+                    b'G' | b'g' => 0b10,
+                    b'T' | b't' => 0b11,
+                    // A and all ambiguous bases map to 0b00
+                    _ => 0b00,
+                };
+                *byte |= bits << shift;
+            }
         }
 
         Self(key)
     }
 }
 
-// Allow: N is a key width in bytes; realistic values are well
-// within u16 range (max ~128 for long-read prefixes).
-#[allow(clippy::cast_possible_truncation)]
 impl<const N: usize> RecordKey for PackedSequenceKey<N> {
-    const WIDTH: u16 = N as u16;
-    const TYPE_TAG: [u8; 16] = make_tag(N);
+    const WIDTH: u16 = {
+        let () = Self::VALID_WIDTH;
+        // The validated maximum of 9999 fits in u16.
+        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+        let width = N as u16;
+        width
+    };
+    const TYPE_TAG: [u8; 16] = {
+        let () = Self::VALID_WIDTH;
+        make_tag(N)
+    };
 
     fn encode_into(&self, out: &mut [u8]) {
+        let () = Self::VALID_WIDTH;
         debug_assert_eq!(out.len(), N);
         out.copy_from_slice(&self.0);
     }
 
     fn decode_from(bytes: &[u8]) -> Result<Self, DryIceError> {
+        let () = Self::VALID_WIDTH;
         let arr: [u8; N] = bytes
             .try_into()
             .map_err(|_| DryIceError::InvalidRecordKeyEncoding {
@@ -120,6 +167,20 @@ pub type LongReadPrefixKey = PackedSequenceKey<128>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_width_boundaries() {
+        assert_eq!(PackedSequenceKey::<0>::BASES, 0);
+        assert_eq!(PackedSequenceKey::<9999>::BASES, 39996);
+        assert_eq!(PackedSequenceKey::<0>::WIDTH, 0);
+        assert_eq!(PackedSequenceKey::<9999>::WIDTH, 9999);
+        assert_eq!(&PackedSequenceKey::<0>::TYPE_TAG, b"spill:seq2b:0000");
+        assert_eq!(&PackedSequenceKey::<9999>::TYPE_TAG, b"spill:seq2b:9999");
+        let empty = PackedSequenceKey::<0>::from_sequence(b"ACGT");
+        let maximum = PackedSequenceKey::<9999>::from_sequence(b"");
+        assert_eq!(empty.0.len(), 0);
+        assert_eq!(maximum.0.len(), 9999);
+    }
 
     #[test]
     fn pack_simple_sequence() {

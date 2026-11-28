@@ -1,3 +1,5 @@
+//! Deduplicate sequencing records by sequence.
+
 use spillover_bio::{Builder, DryIceCodec, SeqRecord};
 
 fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {

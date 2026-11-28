@@ -1,3 +1,5 @@
+//! Exercise in-memory sorting of sequencing records.
+
 use std::{cmp::Ordering, convert::Infallible, io::Read};
 
 use dryice::{NameCodec, QualityCodec, SequenceCodec};
@@ -56,7 +58,7 @@ fn transferred_vec_moves_original_records() {
     reads.push(read("b", "C"));
     let original = reads[0].sequence().as_ptr();
     let mut sorter = Builder::new().sort_by_name().build_from(reads);
-    sorter.push(read("a", "A"));
+    sorter.push(read("a", "A")).expect("admit record");
     let mut output = sorter.finish();
     assert_eq!(
         output.next().expect("first").expect("infallible").name(),
@@ -80,7 +82,7 @@ fn owned_and_arena_output_share_dedup_history_across_traversal() {
         .dedup_by_sequence()
         .build();
     for record in fixture() {
-        sorter.push(record);
+        sorter.push(record).expect("admit record");
     }
     let mut output = sorter.finish();
     assert_eq!(
@@ -108,7 +110,7 @@ fn owned_and_arena_output_share_dedup_history_across_traversal() {
         .arena(&mut arena)
         .build();
     for record in fixture() {
-        sorter.push(&record);
+        sorter.push(&record).expect("admit record");
     }
     let mut output = sorter.finish();
     let first = output.next().expect("first").expect("infallible");
@@ -128,8 +130,8 @@ fn owned_and_arena_output_share_dedup_history_across_traversal() {
 fn arena_reset_retains_capacity_and_sink_failure_is_classified() {
     let mut arena = SeqRecordArena::with_capacity(1024);
     let mut sorter = Builder::new().sort_by_name().arena(&mut arena).build();
-    sorter.push(&read("a", "A"));
-    sorter.push(&read("b", "C"));
+    sorter.push(&read("a", "A")).expect("admit a");
+    sorter.push(&read("b", "C")).expect("admit b");
     let result = sorter
         .finish()
         .items()
@@ -151,7 +153,7 @@ fn explicit_arena_materialization_copies_only_accepted_records() {
         .arena(&mut arena)
         .build();
     for record in fixture() {
-        sorter.push(&record);
+        sorter.push(&record).expect("admit record");
     }
     let mut owned = Vec::new();
     sorter
@@ -245,14 +247,18 @@ fn same_order_infers_single_external_reads_and_intact_memory_pairs() {
     assert_eq!(reads, [read("a", "T"), read("b", "A"), read("c", "G")]);
 
     let mut memory = Builder::new().sort_by(ConfigurationNameOrder).build();
-    memory.push(ReadPair::from_mates(
-        SeqRecord::new("b/1", "AC", "!#"),
-        SeqRecord::new("b/2", "TG", "$%"),
-    ));
-    memory.push(ReadPair::from_mates(
-        SeqRecord::new("a/1", "GT", "&'"),
-        SeqRecord::new("a/2", "CA", "()"),
-    ));
+    memory
+        .push(ReadPair::from_mates(
+            SeqRecord::new("b/1", "AC", "!#"),
+            SeqRecord::new("b/2", "TG", "$%"),
+        ))
+        .expect("admit pair");
+    memory
+        .push(ReadPair::from_mates(
+            SeqRecord::new("a/1", "GT", "&'"),
+            SeqRecord::new("a/2", "CA", "()"),
+        ))
+        .expect("admit pair");
     let pairs: Vec<_> = memory
         .finish()
         .collect::<Result<_, _>>()
@@ -305,8 +311,8 @@ fn empty_builds_infer_inputs_for_custom_and_wrapped_orders() {
 #[test]
 fn extensions_and_non_clone_metadata_need_no_codec() {
     let mut sorter = Builder::new().sort_by(ByLength).build();
-    sorter.push(read("long", "AAAA"));
-    sorter.push(read("short", "A"));
+    sorter.push(read("long", "AAAA")).expect("admit long");
+    sorter.push(read("short", "A")).expect("admit short");
     assert_eq!(
         sorter
             .finish()
@@ -340,7 +346,7 @@ fn all_single_presets_and_radix_sort_larger_inputs() {
         .map(|i| {
             let name = format!("read-{i:04}");
             let sequence: String = (0..16)
-                .map(|shift| b"ACGT"[(i >> (shift * 2)) & 3] as char)
+                .map(|shift| char::from(b"ACGT"[(i >> (shift * 2)) & 3]))
                 .collect();
             read(&name, &sequence)
         })
@@ -386,7 +392,7 @@ fn pair_presets_preserve_whole_pairs() {
         ($builder:expr, $order:expr) => {{
             let mut sorter = $builder.build();
             for pair in pairs.clone() {
-                sorter.push(pair);
+                sorter.push(pair).expect("admit pair");
             }
             let result: Vec<_> = sorter
                 .finish()

@@ -90,9 +90,11 @@ impl<R: SeqRecordParts> SortKey<R> for LengthKey {
     where
         R: 'a;
 
-    #[allow(clippy::cast_possible_truncation)]
     fn key(&self, item: &R) -> u64 {
-        item.sequence().len() as u64
+        // Supported targets have at most 64-bit pointers.
+        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+        let length = item.sequence().len() as u64;
+        length
     }
 }
 
@@ -254,7 +256,7 @@ impl<const N: usize> SequenceOrder<N> {
     /// Switch to exact raw sequence-then-quality ordering
     /// without record key acceleration.
     #[must_use]
-    pub fn unkeyed(self) -> UnkeyedSequenceOrder {
+    pub const fn unkeyed(self) -> UnkeyedSequenceOrder {
         UnkeyedSequenceOrder
     }
 }
@@ -272,15 +274,16 @@ impl<R: SeqRecordParts + ?Sized> Compare<R> for NameOrder {
 
 fn derive_name_key<R: SeqRecordParts + ?Sized>(record: &R) -> dryice::Bytes16Key {
     let mut key = [0u8; 16];
-    let len = record.name().len().min(16);
-    key[..len].copy_from_slice(&record.name()[..len]);
+    for (destination, source) in key.iter_mut().zip(record.name()) {
+        *destination = *source;
+    }
     dryice::Bytes16Key(key)
 }
 
 impl NameOrder {
     /// Opt out of record key acceleration.
     #[must_use]
-    pub fn unkeyed(self) -> UnkeyedNameOrder {
+    pub const fn unkeyed(self) -> UnkeyedNameOrder {
         UnkeyedNameOrder
     }
 }
@@ -299,15 +302,17 @@ impl<R: SeqRecordParts + ?Sized> Compare<R> for LengthOrder {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn derive_length_key<R: SeqRecordParts + ?Sized>(record: &R) -> dryice::Bytes8Key {
-    dryice::Bytes8Key((record.sequence().len() as u64).to_be_bytes())
+    // Supported targets have at most 64-bit pointers.
+    #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+    let length = record.sequence().len() as u64;
+    dryice::Bytes8Key(length.to_be_bytes())
 }
 
 impl LengthOrder {
     /// Opt out of record key acceleration.
     #[must_use]
-    pub fn unkeyed(self) -> UnkeyedLengthOrder {
+    pub const fn unkeyed(self) -> UnkeyedLengthOrder {
         UnkeyedLengthOrder
     }
 }
@@ -533,7 +538,7 @@ enum RecordDedupMode {
 impl RecordDedup {
     /// Match record names.
     #[must_use]
-    pub fn by_name() -> Self {
+    pub const fn by_name() -> Self {
         Self {
             mode: RecordDedupMode::Name,
             previous: None,
@@ -542,7 +547,7 @@ impl RecordDedup {
 
     /// Match sequence bytes.
     #[must_use]
-    pub fn by_sequence() -> Self {
+    pub const fn by_sequence() -> Self {
         Self {
             mode: RecordDedupMode::Sequence,
             previous: None,
@@ -551,7 +556,7 @@ impl RecordDedup {
 
     /// Match sequence and quality bytes.
     #[must_use]
-    pub fn by_sequence_and_quality() -> Self {
+    pub const fn by_sequence_and_quality() -> Self {
         Self {
             mode: RecordDedupMode::SequenceAndQuality,
             previous: None,
@@ -571,37 +576,43 @@ pub struct RecordRepresentative {
 
 impl RecordRepresentative {
     fn copy_from<R: SeqRecordParts + ?Sized>(&mut self, record: &R) {
-        let total_len = record.name().len() + record.sequence().len() + record.quality().len();
+        let name = record.name();
+        let sequence = record.sequence();
+        let quality = record.quality();
+        #[allow(clippy::expect_used)]
+        let total_len = name
+            .len()
+            .checked_add(sequence.len())
+            .and_then(|length| length.checked_add(quality.len()))
+            .expect("combined record field lengths must fit in usize");
 
+        let additional = total_len.saturating_sub(self.bytes.len());
+        self.bytes.reserve(additional);
         self.bytes.clear();
-        self.bytes.reserve(total_len);
-        self.name_len = record.name().len();
-        self.sequence_len = record.sequence().len();
-        self.bytes.extend_from_slice(record.name());
-        self.bytes.extend_from_slice(record.sequence());
-        self.bytes.extend_from_slice(record.quality());
-    }
-
-    fn sequence_start(&self) -> usize {
-        self.name_len
-    }
-
-    fn sequence_end(&self) -> usize {
-        self.name_len + self.sequence_len
+        self.bytes.extend_from_slice(name);
+        self.bytes.extend_from_slice(sequence);
+        self.bytes.extend_from_slice(quality);
+        self.name_len = name.len();
+        self.sequence_len = sequence.len();
     }
 }
 
 impl SeqRecordParts for RecordRepresentative {
     fn name(&self) -> &[u8] {
-        &self.bytes[..self.name_len]
+        let (name, _) = self.bytes.split_at(self.name_len);
+        name
     }
 
     fn sequence(&self) -> &[u8] {
-        &self.bytes[self.sequence_start()..self.sequence_end()]
+        let (_, rest) = self.bytes.split_at(self.name_len);
+        let (sequence, _) = rest.split_at(self.sequence_len);
+        sequence
     }
 
     fn quality(&self) -> &[u8] {
-        &self.bytes[self.sequence_end()..]
+        let (_, rest) = self.bytes.split_at(self.name_len);
+        let (_, quality) = rest.split_at(self.sequence_len);
+        quality
     }
 }
 
@@ -878,7 +889,7 @@ impl Builder {
     pub fn new() -> Self {
         let limit = ByteLimit::new(DEFAULT_BUDGET);
         let core = spillover::sorter::Builder::for_order().byte_limit(limit);
-        Builder {
+        Self {
             core,
             codec: NeedsCodec,
             storage: OwnedStorage,
@@ -1310,8 +1321,8 @@ impl<'a, O, C, CS, D> Builder<OrderedCore<O, ItemLimit, CS, D>, C, ArenaStorage<
 where
     C: sealed::ResolveCodec,
     O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>,
-    for<'v> O: Compare<SeqRecordView<'v>>,
+        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>
+        + for<'v> Compare<SeqRecordView<'v>>,
     for<'v> CS: ChunkSorter<SeqRecordView<'v>, O>,
 {
     /// Build an item-limited sorter over the selected arena.
@@ -1342,8 +1353,8 @@ impl<'a, O, C, CS, D> Builder<OrderedCore<O, ByteLimit, CS, D>, C, ArenaStorage<
 where
     C: sealed::ResolveCodec,
     O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>,
-    for<'v> O: Compare<SeqRecordView<'v>>,
+        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>
+        + for<'v> Compare<SeqRecordView<'v>>,
     for<'v> CS:
         ChunkSorter<SeqRecordView<'v>, O> + spillover::chunk::EstimateSortMemory<SeqRecordView<'v>>,
 {
@@ -1374,10 +1385,11 @@ impl<'a, O, C, CS, D> Builder<OrderedCore<O, ItemLimit, CS, D>, C, ArenaStorage<
 where
     O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
         + KeyedOrder
-        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>,
+        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>
+        + for<'v> DeriveKey<SeqRecordView<'v>>
+        + for<'v> Compare<SeqRecordView<'v>>,
     O::StoredKey: RecordKey + Clone + 'static,
     C: sealed::ResolveCodec,
-    for<'v> O: DeriveKey<SeqRecordView<'v>> + Compare<SeqRecordView<'v>>,
     for<'v, 'order> CS: ChunkSorter<
             spillover::key::Keyed<usize, O::StoredKey>,
             spillover::key::KeyedEntryCompare<'order, SeqRecordView<'v>, O>,
@@ -1411,14 +1423,14 @@ impl<'a, O, C, CS, D> Builder<OrderedCore<O, ByteLimit, CS, D>, C, ArenaStorage<
 where
     O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
         + KeyedOrder
-        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>,
+        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>
+        + for<'v> DeriveKey<SeqRecordView<'v>>
+        + for<'v> spillover::key::EstimateKeyMemory<SeqRecordView<'v>>
+        + for<'v> Compare<SeqRecordView<'v>>,
     O::StoredKey: RecordKey + Clone + 'static,
     C: sealed::ResolveCodec,
-    CS: spillover::chunk::EstimateSortMemory<spillover::key::Keyed<usize, O::StoredKey>>,
-    for<'v> O: DeriveKey<SeqRecordView<'v>>
-        + spillover::key::EstimateKeyMemory<SeqRecordView<'v>>
-        + Compare<SeqRecordView<'v>>,
-    for<'v, 'order> CS: ChunkSorter<
+    CS: spillover::chunk::EstimateSortMemory<spillover::key::Keyed<usize, O::StoredKey>>
+        + for<'v, 'order> ChunkSorter<
             spillover::key::Keyed<usize, O::StoredKey>,
             spillover::key::KeyedEntryCompare<'order, SeqRecordView<'v>, O>,
         >,
@@ -1447,6 +1459,45 @@ mod tests {
 
     fn make_record(name: &[u8], seq: &[u8], qual: &[u8]) -> SeqRecord {
         SeqRecord::new(name, seq, qual)
+    }
+
+    #[test]
+    fn representative_capture_reads_each_field_once() {
+        struct Counted {
+            name: std::cell::Cell<usize>,
+            sequence: std::cell::Cell<usize>,
+            quality: std::cell::Cell<usize>,
+        }
+
+        impl SeqRecordParts for Counted {
+            fn name(&self) -> &[u8] {
+                self.name.set(self.name.get() + 1);
+                b"name"
+            }
+
+            fn sequence(&self) -> &[u8] {
+                self.sequence.set(self.sequence.get() + 1);
+                b"AC"
+            }
+
+            fn quality(&self) -> &[u8] {
+                self.quality.set(self.quality.get() + 1);
+                b"!#"
+            }
+        }
+
+        let record = Counted {
+            name: std::cell::Cell::new(0),
+            sequence: std::cell::Cell::new(0),
+            quality: std::cell::Cell::new(0),
+        };
+        let representative = RecordDedup::by_name().capture(&record);
+        assert_eq!(record.name.get(), 1);
+        assert_eq!(record.sequence.get(), 1);
+        assert_eq!(record.quality.get(), 1);
+        assert_eq!(representative.name(), b"name");
+        assert_eq!(representative.sequence(), b"AC");
+        assert_eq!(representative.quality(), b"!#");
     }
 
     #[test]

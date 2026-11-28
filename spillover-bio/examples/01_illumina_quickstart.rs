@@ -1,3 +1,5 @@
+//! Sort sequencing records in Illumina order.
+
 use spillover_bio::{Builder, DryIceCodec, SeqRecord};
 
 fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
