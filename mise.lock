@@ -138,7 +138,19 @@ checksum_source = "mise-versions"
 url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.1.4/deslop-please-aarch64-unknown-linux-musl-v0.1.4.tar.gz"
 url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/786037051"
 
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-arm64-musl"]
+checksum = "sha256:d103153dbb6e5417f4ed523f33ccb6dbff96a8e01eb294c115df8f898c8a6c7f"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.1.4/deslop-please-aarch64-unknown-linux-musl-v0.1.4.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/786037051"
+
 [tools."github:deterministic-machines/deslop-please"."platforms.linux-x64"]
+checksum = "sha256:4d2a26d55db443f652bc9bb1ce1821a18cae16dd6bed5356755a74036e2bf1ca"
+checksum_source = "mise-versions"
+url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.1.4/deslop-please-x86_64-unknown-linux-musl-v0.1.4.tar.gz"
+url_api = "https://api.github.com/repos/deterministic-machines/deslop-please/releases/assets/786037050"
+
+[tools."github:deterministic-machines/deslop-please"."platforms.linux-x64-musl"]
 checksum = "sha256:4d2a26d55db443f652bc9bb1ce1821a18cae16dd6bed5356755a74036e2bf1ca"
 checksum_source = "mise-versions"
 url = "https://github.com/deterministic-machines/deslop-please/releases/download/v0.1.4/deslop-please-x86_64-unknown-linux-musl-v0.1.4.tar.gz"
