@@ -44,7 +44,7 @@ pub use pair::{
     PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder, PairNameOrder,
     PairQualityOrder, PairSequenceExactOrder, PairSequenceOrder,
 };
-use sealed::RunShape;
+use sealed::{Framing, RunShape};
 
 /// Sort key that extracts sequence and quality as a tuple.
 ///
@@ -112,8 +112,11 @@ mod sealed {
         fn resolve(self) -> crate::codec::DryIceCodec<Self::S, Self::Q, Self::N>;
     }
 
-    /// Selects framing for supported owned inputs and dedup configurations.
-    pub trait RunShape<C, D> {
+    /// Selects native run framing when building a sorter.
+    pub struct Framing;
+
+    /// Maps an owned input, configured codec, and dedup mode to a run codec.
+    pub trait RunShape<I, C, D> {
         type Codec;
         fn frame(codec: C) -> Self::Codec;
     }
@@ -367,6 +370,31 @@ impl<R: SeqRecordParts + ?Sized> spillover::key::DeriveKey<R> for LengthOrder {
 impl<R: SeqRecordParts + ?Sized> spillover::key::EstimateKeyMemory<R> for LengthOrder {
     fn estimate_key_memory(&self, _: &R) -> spillover::key::KeyMemory {
         spillover::key::KeyMemory::NONE
+    }
+}
+
+impl<const N: usize, R: SeqRecordParts> ChunkSorter<R, SequenceOrder<N>> for RadixThenRefine<N> {
+    fn sort(&self, chunk: &mut [R], cmp: &SequenceOrder<N>) {
+        Self::sort_impl(chunk, &|left, right| cmp.compare(left, right));
+    }
+}
+
+impl<'a, const N: usize, I>
+    ChunkSorter<
+        spillover::key::Keyed<usize, PackedSequenceKey<N>>,
+        spillover::key::KeyedEntryCompare<'a, I, SequenceOrder<N>>,
+    > for RadixThenRefine<N>
+where
+    SequenceOrder<N>: Compare<I>,
+{
+    fn sort(
+        &self,
+        entries: &mut [spillover::key::Keyed<usize, PackedSequenceKey<N>>],
+        cmp: &spillover::key::KeyedEntryCompare<'a, I, SequenceOrder<N>>,
+    ) {
+        crate::radix::sort_entries(entries, 0, &|entry| entry.stored_key(), &|left, right| {
+            cmp.compare(left, right)
+        });
     }
 }
 
@@ -693,7 +721,7 @@ where
     }
 }
 
-impl<C, D> RunShape<C, D> for SeqRecord {
+impl<C, D> RunShape<SeqRecord, C, D> for Framing {
     type Codec = C;
 
     fn frame(codec: C) -> C {
@@ -701,7 +729,7 @@ impl<C, D> RunShape<C, D> for SeqRecord {
     }
 }
 
-impl<S, Q, N> RunShape<DryIceCodec<S, Q, N>, NoDedup> for ReadPair<SeqRecord> {
+impl<S, Q, N> RunShape<ReadPair<SeqRecord>, DryIceCodec<S, Q, N>, NoDedup> for Framing {
     type Codec = PairCodec<DryIceCodec<S, Q, N>>;
 
     fn frame(codec: DryIceCodec<S, Q, N>) -> Self::Codec {
@@ -709,7 +737,7 @@ impl<S, Q, N> RunShape<DryIceCodec<S, Q, N>, NoDedup> for ReadPair<SeqRecord> {
     }
 }
 
-impl<K, S, Q, N> RunShape<KeyedDryIceCodec<K, S, Q, N>, NoDedup> for ReadPair<SeqRecord> {
+impl<K, S, Q, N> RunShape<ReadPair<SeqRecord>, KeyedDryIceCodec<K, S, Q, N>, NoDedup> for Framing {
     type Codec = PairCodec<KeyedDryIceCodec<K, S, Q, N>>;
 
     fn frame(codec: KeyedDryIceCodec<K, S, Q, N>) -> Self::Codec {
@@ -1197,7 +1225,8 @@ type NativeKeyedCodec<O, C> = KeyedDryIceCodec<
     <C as sealed::ResolveCodec>::N,
 >;
 type OwnedInput<O, C> = <O as CompatibleWith<ResolvedCodec<C>>>::Input;
-type KeyedRunCodec<O, C, D> = <OwnedInput<O, C> as RunShape<NativeKeyedCodec<O, C>, D>>::Codec;
+type KeyedRunCodec<O, C, D> =
+    <Framing as RunShape<OwnedInput<O, C>, NativeKeyedCodec<O, C>, D>>::Codec;
 type NativeRecord<C> = <<C as KeyedCodec>::KeyedCursor<BufReader<File>> as CodecCursor>::Record;
 type NativeSorter<O, C, CS, L, D> = spillover::sorter::Sorter<
     OwnedInput<O, C>,
@@ -1218,7 +1247,7 @@ macro_rules! owned_keyed_builder {
                 + Compare<OwnedInput<O, C>> + Compare<NativeRecord<KeyedRunCodec<O, C, D>>>,
             O::StoredKey: RecordKey + Clone + 'static,
             C: sealed::ResolveCodec,
-            OwnedInput<O, C>: RunShape<NativeKeyedCodec<O, C>, D>,
+            Framing: RunShape<OwnedInput<O, C>, NativeKeyedCodec<O, C>, D>,
             KeyedRunCodec<O, C, D>: KeyedCodec<Key = O::StoredKey>
                 + EncodeKeyedRun<OwnedInput<O, C>>
                 + EncodeKeyedRun<NativeRecord<KeyedRunCodec<O, C, D>>>,
@@ -1230,7 +1259,7 @@ macro_rules! owned_keyed_builder {
             pub fn build(self) -> NativeSorter<O, C, CS, $limit, D> {
                 let codec = self.codec.resolve();
                 let keyed_codec: NativeKeyedCodec<O, C> = codec.with_record_key();
-                let framed = OwnedInput::<O, C>::frame(keyed_codec);
+                let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(keyed_codec);
                 self.core.keyed_codec(framed).build()
             }
         }
@@ -1251,7 +1280,7 @@ type ResolvedCodec<C> = DryIceCodec<
     <C as sealed::ResolveCodec>::Q,
     <C as sealed::ResolveCodec>::N,
 >;
-type RunCodec<O, C, D> = <OwnedInput<O, C> as RunShape<ResolvedCodec<C>, D>>::Codec;
+type RunCodec<O, C, D> = <Framing as RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>>::Codec;
 type NativeOrdinaryRecord<C> = <<C as Codec>::Cursor<BufReader<File>> as CodecCursor>::Record;
 type NativeUnkeyedSorter<O, C, CS, L, D> = spillover::sorter::Sorter<
     OwnedInput<O, C>,
@@ -1271,7 +1300,7 @@ where
     O: CompatibleWith<ResolvedCodec<C>>
         + Compare<OwnedInput<O, C>>
         + Compare<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    OwnedInput<O, C>: RunShape<ResolvedCodec<C>, D>,
+    Framing: RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>,
     RunCodec<O, C, D>:
         Codec + EncodeRun<OwnedInput<O, C>> + EncodeRun<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
     CS: ChunkSorter<OwnedInput<O, C>, O>,
@@ -1280,7 +1309,7 @@ where
     #[must_use]
     pub fn build(self) -> NativeUnkeyedBuilt<O, C, CS, spillover::sorter::ItemLimit, D> {
         let codec = self.codec.resolve();
-        let framed = OwnedInput::<O, C>::frame(codec);
+        let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(codec);
         self.core.codec(framed).build()
     }
 }
@@ -1291,7 +1320,8 @@ where
     O: CompatibleWith<ResolvedCodec<C>>
         + Compare<OwnedInput<O, C>>
         + Compare<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    OwnedInput<O, C>: RunShape<ResolvedCodec<C>, D> + GetSize,
+    OwnedInput<O, C>: GetSize,
+    Framing: RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>,
     RunCodec<O, C, D>:
         Codec + EncodeRun<OwnedInput<O, C>> + EncodeRun<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
     CS: ChunkSorter<OwnedInput<O, C>, O> + spillover::chunk::EstimateSortMemory<OwnedInput<O, C>>,
@@ -1300,7 +1330,7 @@ where
     #[must_use]
     pub fn build(self) -> NativeUnkeyedBuilt<O, C, CS, spillover::sorter::ByteLimit, D> {
         let codec = self.codec.resolve();
-        let framed = OwnedInput::<O, C>::frame(codec);
+        let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(codec);
         self.core.codec(framed).build()
     }
 }

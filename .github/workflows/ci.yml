@@ -28,7 +28,7 @@ jobs:
         uses: jdx/mise-action@v4
         with:
           version: 2026.10.22
-          install_args: rust github:nextest-rs/nextest mr-boxington github:bahdotsh/wrkflw
+          install_args: rust github:nextest-rs/nextest mr-boxington github:bahdotsh/wrkflw github:deterministic-machines/deslop-please
           cache: false
 
       - name: Cache cargo dependencies

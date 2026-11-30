@@ -1,6 +1,6 @@
 //! In-place MSD radix sort for genomic sequence records.
 //!
-//! [`RadixThenRefine`] implements spillover's [`ChunkSorter`]
+//! [`RadixThenRefine`] implements spillover's [`ChunkSorter`](spillover::chunk::ChunkSorter)
 //! trait using an in-place most-significant-digit radix sort on
 //! packed sequence key bytes, followed by a comparison-based
 //! refinement pass for tiebreaking within equal-key groups.
@@ -11,10 +11,7 @@
 
 use std::cmp::Ordering;
 
-use spillover::{
-    chunk::{ChunkSorter, EstimateSortMemory, SortMemory},
-    compare::Compare,
-};
+use spillover::chunk::{EstimateSortMemory, SortMemory};
 
 use crate::{key::PackedSequenceKey, record::SeqRecordParts};
 
@@ -56,33 +53,6 @@ struct TemporaryEntry<const N: usize> {
     key: PackedSequenceKey<N>,
 }
 
-impl<const N: usize, R: SeqRecordParts> ChunkSorter<R, crate::sort::SequenceOrder<N>>
-    for RadixThenRefine<N>
-{
-    fn sort(&self, chunk: &mut [R], cmp: &crate::sort::SequenceOrder<N>) {
-        Self::sort_impl(chunk, &|left, right| cmp.compare(left, right));
-    }
-}
-
-impl<'a, const N: usize, I>
-    ChunkSorter<
-        spillover::key::Keyed<usize, PackedSequenceKey<N>>,
-        spillover::key::KeyedEntryCompare<'a, I, crate::sort::SequenceOrder<N>>,
-    > for RadixThenRefine<N>
-where
-    crate::sort::SequenceOrder<N>: Compare<I>,
-{
-    fn sort(
-        &self,
-        entries: &mut [spillover::key::Keyed<usize, PackedSequenceKey<N>>],
-        cmp: &spillover::key::KeyedEntryCompare<'a, I, crate::sort::SequenceOrder<N>>,
-    ) {
-        sort_entries(entries, 0, &|entry| entry.stored_key(), &|left, right| {
-            cmp.compare(left, right)
-        });
-    }
-}
-
 impl<const N: usize> EstimateSortMemory<spillover::key::Keyed<usize, PackedSequenceKey<N>>>
     for RadixThenRefine<N>
 {
@@ -105,7 +75,7 @@ impl<const N: usize, R: SeqRecordParts> EstimateSortMemory<R> for RadixThenRefin
     clippy::indexing_slicing,
     reason = "byte_pos is below N; byte buckets index 256-element tables; bucket counts partition entries into disjoint in-bounds intervals, and an out-of-place item has an available destination"
 )]
-fn sort_entries<const N: usize, E>(
+pub(crate) fn sort_entries<const N: usize, E>(
     entries: &mut [E],
     byte_pos: usize,
     key: &impl Fn(&E) -> &PackedSequenceKey<N>,
@@ -188,7 +158,7 @@ impl<const N: usize> RadixThenRefine<N> {
         clippy::indexing_slicing,
         reason = "sources are enumerated from chunk and only reordered while the chunk remains unchanged during comparisons"
     )]
-    fn sort_impl<R: SeqRecordParts>(chunk: &mut [R], cmp: &impl Fn(&R, &R) -> Ordering) {
+    pub(crate) fn sort_impl<R: SeqRecordParts>(chunk: &mut [R], cmp: &impl Fn(&R, &R) -> Ordering) {
         let mut entries: Vec<TemporaryEntry<N>> = chunk
             .iter()
             .enumerate()
@@ -220,6 +190,8 @@ mod tests {
     use super::*;
     use crate::record::SeqRecord;
     use crate::sort::SequenceOrder;
+    use spillover::chunk::ChunkSorter;
+    use spillover::compare::Compare;
 
     fn make_record(name: &[u8], seq: &[u8], qual: &[u8]) -> SeqRecord {
         SeqRecord::new(name, seq, qual)

@@ -6,7 +6,7 @@
 //! Exact deduplication requires the sort order to place equivalent records
 //! together; otherwise only adjacent matches are removed.
 
-use crate::{SortedItemsError, sorter::VisitSortedItems};
+use crate::{SortedItemsError, sorted::VisitSortedItems};
 
 /// Maintains the representative of the last accepted record.
 ///

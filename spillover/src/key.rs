@@ -24,6 +24,8 @@
 
 use std::cmp::Ordering;
 
+use crate::compare::Reverse;
+
 /// An item associated with its original stored key.
 ///
 /// The key may have been preserved through encoding and decoding the item.
@@ -221,6 +223,26 @@ impl KeyMemory {
 pub trait EstimateKeyMemory<I: ?Sized>: KeyedOrder {
     /// Return a conservative allowance for this input.
     fn estimate_key_memory(&self, input: &I) -> KeyMemory;
+}
+
+impl<O: KeyedOrder> KeyedOrder for Reverse<O> {
+    type StoredKey = O::StoredKey;
+
+    fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
+        self.0.compare_keys(left, right).reverse()
+    }
+}
+
+impl<I: ?Sized, O: DeriveKey<I>> DeriveKey<I> for Reverse<O> {
+    fn derive_key(&self, item: &I) -> Self::StoredKey {
+        self.0.derive_key(item)
+    }
+}
+
+impl<I: ?Sized, O: EstimateKeyMemory<I>> EstimateKeyMemory<I> for Reverse<O> {
+    fn estimate_key_memory(&self, item: &I) -> KeyMemory {
+        self.0.estimate_key_memory(item)
+    }
 }
 
 /// Extract a sort key from an item.

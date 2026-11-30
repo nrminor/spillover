@@ -20,6 +20,14 @@ pub mod dedup;
 mod error;
 pub mod key;
 pub mod merge;
+mod merge_mode {
+    /// Merge mode: temporary runs store records without record keys.
+    pub struct Unkeyed;
+
+    /// Merge mode: compare stored keys first, then full records on ties.
+    pub struct Keyed;
+}
+mod sorted;
 pub mod sorter;
 
 #[cfg(feature = "rayon")]
