@@ -272,7 +272,8 @@ fn assert_original_keys_through_two_passes(fan_in: usize, scores: Vec<Vec<u8>>) 
     };
 
     let mut writes = 0;
-    let reduced = reduce_runs(runs, fan_in, |group| {
+    let validated_fan_in = FanIn::new(fan_in).expect("fan-in must be at least two");
+    let reduced = reduce_runs(runs, validated_fan_in, |group| {
         // f²+1 inputs produce f+1 writes in pass one, then two in pass two.
         let first_pass_writes = fan_in.checked_add(1).expect("pass count fits");
         let pass = if writes < first_pass_writes { 1 } else { 2 };
@@ -388,8 +389,10 @@ fn sorted_input_runs(scenario: InitialRunCount) -> impl Strategy<Value = (usize,
 }
 
 fn merge_config(fan_in: usize, initial_count: usize) -> MergeConfig {
-    let max_fan_in = NonZeroUsize::new(fan_in).unwrap_or_else(|| {
-        panic!("configure merge: fan-in {fan_in} must be nonzero; initial runs={initial_count}")
+    let max_fan_in = FanIn::new(fan_in).unwrap_or_else(|| {
+        panic!(
+            "configure merge: fan-in {fan_in} must be at least two; initial runs={initial_count}"
+        )
     });
     MergeConfig {
         max_fan_in,
@@ -530,7 +533,8 @@ fn intermediate_merge_passes_respect_fan_in_and_expected_run_counts() {
             let runs = spill_runs(&merger, &batches, fan_in);
 
             let mut group_sizes = Vec::new();
-            let reduced = reduce_runs(runs, fan_in, |group| {
+            let validated_fan_in = FanIn::new(fan_in).expect("fan-in must be at least two");
+            let reduced = reduce_runs(runs, validated_fan_in, |group| {
                 group_sizes.push(group.len());
                 merger.spill_group(group)
             })
@@ -598,7 +602,7 @@ proptest! {
             peak: Cell::new(0),
         };
         let config = MergeConfig {
-            max_fan_in: NonZeroUsize::new(3).expect("fan-in three is nonzero"),
+            max_fan_in: FanIn::new(3).expect("fan-in must be at least two"),
             temp_dir: Some(directory.path().to_path_buf()),
             ..MergeConfig::default()
         };
@@ -655,7 +659,7 @@ proptest! {
             peak: Cell::new(0),
         };
         let config = MergeConfig {
-            max_fan_in: NonZeroUsize::new(3).expect("fan-in three is nonzero"),
+            max_fan_in: FanIn::new(3).expect("fan-in must be at least two"),
             temp_dir: Some(directory.path().to_path_buf()),
             ..MergeConfig::default()
         };
@@ -706,7 +710,7 @@ proptest! {
             peak: Cell::new(0),
         };
         let config = MergeConfig {
-            max_fan_in: NonZeroUsize::new(2).expect("fan-in two is nonzero"),
+            max_fan_in: FanIn::new(2).expect("fan-in must be at least two"),
             temp_dir: Some(directory.path().to_path_buf()),
             ..MergeConfig::default()
         };
@@ -762,7 +766,7 @@ proptest! {
             peak: Cell::new(0),
         };
         let config = MergeConfig {
-            max_fan_in: NonZeroUsize::new(3).expect("fan-in three is nonzero"),
+            max_fan_in: FanIn::new(3).expect("fan-in must be at least two"),
             temp_dir: Some(directory.path().to_path_buf()),
             ..MergeConfig::default()
         };
@@ -830,7 +834,7 @@ proptest! {
             peak: Cell::new(0),
         };
         let config = MergeConfig {
-            max_fan_in: NonZeroUsize::new(fan_in).expect("generated fan-in is nonzero"),
+            max_fan_in: FanIn::new(fan_in).expect("generated fan-in must be at least two"),
             temp_dir: Some(directory.path().to_path_buf()),
             ..MergeConfig::default()
         };

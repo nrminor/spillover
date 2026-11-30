@@ -17,7 +17,6 @@ use std::{
     cmp::Ordering,
     convert::Infallible,
     io::{BufReader, BufWriter},
-    num::NonZeroUsize,
     path::PathBuf,
 };
 
@@ -90,12 +89,51 @@ impl<CE> From<BufferError> for MergeError<CE> {
 /// Shorthand for results carrying a [`MergeError`].
 pub type MergeResult<T, CE> = Result<T, MergeError<CE>>;
 
+/// Maximum number of runs merged in one pass, always at least two.
+///
+/// A value below two cannot reduce the number of runs.
+///
+/// ```
+/// use spillover::FanIn;
+///
+/// const FAN_IN: FanIn = match FanIn::new(4) {
+///     Some(value) => value,
+///     None => panic!("fan-in must be at least two"),
+/// };
+/// assert_eq!(FAN_IN.get(), 4);
+/// ```
+///
+/// ```compile_fail,E0080
+/// use spillover::FanIn;
+///
+/// const INVALID: FanIn = match FanIn::new(1) {
+///     Some(value) => value,
+///     None => panic!("fan-in must be at least two"),
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanIn(usize);
+
+impl FanIn {
+    /// Validate a maximum number of runs per merge pass.
+    #[must_use]
+    pub const fn new(value: usize) -> Option<Self> {
+        if value >= 2 { Some(Self(value)) } else { None }
+    }
+
+    /// Return the validated maximum number of runs.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// Configuration for the merge engine.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MergeConfig {
     /// Maximum number of sorted runs to merge in a single pass.
-    pub max_fan_in: NonZeroUsize,
+    pub max_fan_in: FanIn,
 
     /// Size of the outer read buffer (in bytes) for each temporary run being
     /// merged.
@@ -130,7 +168,7 @@ fn write_and_flush_run<W: std::io::Write, E>(
 impl Default for MergeConfig {
     fn default() -> Self {
         Self {
-            max_fan_in: NonZeroUsize::MIN.saturating_add(127),
+            max_fan_in: FanIn(128),
             read_buffer_bytes: 64 * 1024,
             write_buffer_bytes: 64 * 1024,
             temp_dir: None,
@@ -355,7 +393,7 @@ impl<C: Codec, Cmp> RunMerger<C, Cmp> {
         C: EncodeRun<<<C as Codec>::Cursor<RunReader> as CodecCursor>::Record>,
         Cmp: Compare<<C::Cursor<RunReader> as CodecCursor>::Record>,
     {
-        let fan_in = self.config.max_fan_in.get();
+        let fan_in = self.config.max_fan_in;
         let final_runs = reduce_runs(runs, fan_in, |group| self.spill_group(group))?;
         let execution = Execution::new(self, final_runs);
         Ok(RunMerge { execution })
@@ -424,7 +462,7 @@ impl<C: KeyedCodec, Cmp> RunMerger<C, Cmp> {
         C: EncodeKeyedRun<<<C as KeyedCodec>::KeyedCursor<RunReader> as CodecCursor>::Record>,
         Cmp: Compare<<C::KeyedCursor<RunReader> as CodecCursor>::Record>,
     {
-        let fan_in = self.config.max_fan_in.get();
+        let fan_in = self.config.max_fan_in;
         let context = KeyedContext {
             codec: self.codec,
             config: self.config,
@@ -445,7 +483,7 @@ impl<C: KeyedCodec, Cmp> RunMerger<C, Cmp> {
         Cmp: crate::key::KeyedOrder<StoredKey = C::Key>
             + Compare<<C::KeyedCursor<RunReader> as CodecCursor>::Record>,
     {
-        let fan_in = self.config.max_fan_in.get();
+        let fan_in = self.config.max_fan_in;
         let context = KeyedContext {
             codec: self.codec,
             config: self.config,
@@ -461,9 +499,10 @@ impl<C: KeyedCodec, Cmp> RunMerger<C, Cmp> {
 
 fn reduce_runs<CE>(
     mut runs: Vec<SortedRun>,
-    fan_in: usize,
+    fan_in: FanIn,
     mut spill_group: impl FnMut(Vec<SortedRun>) -> MergeResult<SortedRun, CE>,
 ) -> MergeResult<Vec<SortedRun>, CE> {
+    let fan_in = fan_in.get();
     while runs.len() > fan_in {
         let mut intermediate = Vec::new();
         while !runs.is_empty() {

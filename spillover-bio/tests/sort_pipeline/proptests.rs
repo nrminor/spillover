@@ -269,8 +269,8 @@ fn merge_single_record_runs_with_raw_codec(
 
     let config = {
         let mut config = MergeConfig::default();
-        config.max_fan_in = NonZeroUsize::new(fan_in)
-            .ok_or_else(|| TestCaseError::fail("fan-in must be nonzero"))?;
+        config.max_fan_in =
+            FanIn::new(fan_in).ok_or_else(|| TestCaseError::fail("fan-in must be at least two"))?;
         config
     };
     let merger = RunMerger::new(DryIceCodec::new(), ILLUMINA_ORDER.unkeyed(), config);
@@ -370,8 +370,7 @@ fn raw_accelerated_sort_handles_fan_in_squared_plus_one_records_with_buffer_limi
 
         let config = {
             let mut config = MergeConfig::default();
-            config.max_fan_in =
-                NonZeroUsize::new(fan_in).expect("fan-in values 2 through 4 must be nonzero");
+            config.max_fan_in = FanIn::new(fan_in).expect("fan-in must be at least two");
             config
         };
         let mut sorter = Builder::new()

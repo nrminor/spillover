@@ -378,7 +378,12 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, Cod, NeedsLimit, (), D, CS> {
 // Flush strategy methods.
 
 impl<SK, Cod, Cmp, D, CS> Builder<SK, Cod, NeedsFlushStrategy, Cmp, D, CS> {
-    /// Byte-based budget with a custom sizing function.
+    /// Set a spill threshold in bytes using a custom item sizing function.
+    ///
+    /// Reported sizes accumulate with saturation at `usize::MAX`. After each
+    /// insertion, a total greater than or equal to `budget` triggers a spill.
+    /// A successful spill resets the total; if that spill fails, the total and
+    /// buffered items remain, including the item just inserted.
     #[must_use]
     pub fn memory_budget<T: 'static>(
         self,
@@ -396,7 +401,10 @@ impl<SK, Cod, Cmp, D, CS> Builder<SK, Cod, NeedsFlushStrategy, Cmp, D, CS> {
         }
     }
 
-    /// Byte-based budget for types implementing [`GetSize`].
+    /// Set a spill threshold in bytes for types implementing [`GetSize`].
+    ///
+    /// Uses the same saturating, post-insertion threshold as
+    /// [`Self::memory_budget`].
     #[must_use]
     pub fn measured_budget<T: GetSize + 'static>(
         self,
@@ -503,7 +511,7 @@ where
                 let item_size: ItemSize<T> = Box::new(|_| std::mem::size_of::<T>());
                 (FlushStrategy::Bytes { budget }, Some(item_size))
             }
-            legacy => (legacy, item_size),
+            strategy => (strategy, item_size),
         };
 
         Sorter {

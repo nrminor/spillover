@@ -379,7 +379,7 @@ impl<W: Write> KeyedCodecWriter<ScoredRecord, StoredScore> for ScoreWriter<W> {
 #[test]
 fn keyed_merge_preserves_original_keys_across_multiple_spill_generations() {
     let mut merge_config = MergeConfig::default();
-    let max_fan_in = NonZeroUsize::new(2).expect("two is nonzero");
+    let max_fan_in = FanIn::new(2).expect("fan-in must be at least two");
     merge_config.max_fan_in = max_fan_in;
     let mut sorter = spillover::sorter::Builder::new()
         .order(ScoreOrder)
@@ -800,7 +800,7 @@ fn borrowed_non_clone_order_survives_intermediate_and_terminal_merge() {
     let comparator = BorrowedPriorityOrder {
         priority: &priority,
     };
-    let max_fan_in = NonZeroUsize::new(2).expect("two is nonzero");
+    let max_fan_in = FanIn::new(2).expect("fan-in must be at least two");
     let mut config = MergeConfig::default();
     config.max_fan_in = max_fan_in;
     let merger = RunMerger::new(NumberCodec, comparator, config);

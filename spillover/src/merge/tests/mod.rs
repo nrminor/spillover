@@ -9,6 +9,14 @@ use crate::{codec::DeriveKey, compare::Natural};
 
 use super::*;
 
+#[test]
+fn fan_in_requires_at_least_two_runs() {
+    assert_eq!(FanIn::new(0), None);
+    assert_eq!(FanIn::new(1), None);
+    assert_eq!(FanIn::new(2).map(FanIn::get), Some(2));
+    assert_eq!(FanIn::new(usize::MAX).map(FanIn::get), Some(usize::MAX));
+}
+
 #[derive(Clone, Copy)]
 enum TransportFailure {
     None,
@@ -895,7 +903,7 @@ fn merge_different_sized_runs() {
 #[test]
 fn bounded_fan_in_triggers_intermediate_spill() {
     let config = MergeConfig {
-        max_fan_in: NonZeroUsize::new(2).expect("2 is not zero"),
+        max_fan_in: FanIn::new(2).expect("fan-in must be at least two"),
         ..MergeConfig::default()
     };
     let merger = RunMerger::new(U64Codec, Natural, config);
@@ -916,7 +924,7 @@ fn bounded_fan_in_triggers_intermediate_spill() {
 #[test]
 fn merge_many_runs_with_small_fan_in() {
     let config = MergeConfig {
-        max_fan_in: NonZeroUsize::new(3).expect("3 is not zero"),
+        max_fan_in: FanIn::new(3).expect("fan-in must be at least two"),
         ..MergeConfig::default()
     };
     let merger = RunMerger::new(U64Codec, Natural, config);
@@ -1034,7 +1042,7 @@ fn intermediate_refill_fault_retires_all_runs_and_readers() {
         peak: Cell::new(0),
     };
     let config = MergeConfig {
-        max_fan_in: NonZeroUsize::new(2).expect("fan-in two is nonzero"),
+        max_fan_in: FanIn::new(2).expect("fan-in must be at least two"),
         temp_dir: Some(directory.path().to_path_buf()),
         ..MergeConfig::default()
     };

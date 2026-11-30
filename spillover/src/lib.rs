@@ -42,7 +42,7 @@ pub use dedup::AdjacentDedup;
 pub use error::SortedItemsError;
 pub use get_size2::GetSize;
 #[doc(inline)]
-pub use merge::{MergeConfig, MergeError};
+pub use merge::{FanIn, MergeConfig, MergeError};
 #[doc(inline)]
 pub use sorter::in_memory::{Builder as InMemoryBuilder, Sorter as InMemorySorter};
 #[doc(inline)]

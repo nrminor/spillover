@@ -974,6 +974,93 @@ fn byte_budget_sorter_accounts_and_commits_at_existing_threshold() {
     assert!(sorter.session.buffer.item_size.is_some());
 }
 
+fn synthetic_item_size(value: u64) -> usize {
+    match value {
+        1 => usize::MAX - 1,
+        2 => 2,
+        3 => usize::MAX,
+        _ => 1,
+    }
+}
+
+#[test]
+fn item_size_threshold_spills_and_resets_when_the_total_reaches_or_exceeds_max() {
+    let mut sorter = Builder::new()
+        .key(Owned(IDENTITY_KEY))
+        .codec(U64Codec)
+        .memory_budget(usize::MAX, |value| synthetic_item_size(*value))
+        .build();
+
+    sorter
+        .push(3)
+        .expect("insert and spill the item whose reported size equals the maximum budget");
+    assert_eq!(sorter.session.accumulator.runs.len(), 1);
+    assert_eq!(sorter.session.buffer.active_bytes, 0);
+    assert!(sorter.session.buffer.items.is_empty());
+
+    sorter
+        .push(1)
+        .expect("buffer the item whose reported size is one byte below the maximum budget");
+    assert_eq!(sorter.session.buffer.active_bytes, usize::MAX - 1);
+    assert_eq!(sorter.session.buffer.items, [1]);
+    assert_eq!(sorter.session.accumulator.runs.len(), 1);
+
+    sorter
+        .push(2)
+        .expect("insert the two-byte item and spill when the sum exceeds the maximum budget");
+    assert_eq!(sorter.session.accumulator.runs.len(), 2);
+    assert_eq!(sorter.session.buffer.active_bytes, 0);
+    assert!(sorter.session.buffer.items.is_empty());
+
+    sorter
+        .push(4)
+        .expect("buffer a one-byte item after the overflowing spill clears the total");
+    assert_eq!(sorter.session.buffer.active_bytes, 1);
+    assert_eq!(sorter.session.buffer.items, [4]);
+    assert_eq!(sorter.session.accumulator.runs.len(), 2);
+
+    let output = sorter
+        .finish()
+        .expect("finish the maximum-budget sort after two spills");
+    let items: Result<Vec<u64>, _> = output.collect();
+    assert_eq!(
+        items.expect("read the four items from the maximum-budget sort"),
+        [1, 2, 3, 4]
+    );
+}
+
+#[test]
+fn failed_spill_at_the_item_size_threshold_retains_the_items_and_saturated_total() {
+    let temp_dir = tempfile::tempdir().expect("create parent directory for the missing spill path");
+    let config = MergeConfig {
+        temp_dir: Some(temp_dir.path().join("missing")),
+        ..MergeConfig::default()
+    };
+    let mut sorter = Builder::new()
+        .key(Owned(IDENTITY_KEY))
+        .codec(U64Codec)
+        .memory_budget(usize::MAX, |value| synthetic_item_size(*value))
+        .merge_config(config)
+        .build();
+
+    sorter
+        .push(1)
+        .expect("buffer the first item without writing to the missing spill directory");
+    let result = sorter.push(2);
+    assert!(
+        matches!(&result, Err(PushError::Run(MergeError::Io(error))) if error.kind() == std::io::ErrorKind::NotFound),
+        "exceeding the maximum budget must trigger a spill to the missing directory; got {result:?}"
+    );
+    assert!(sorter.session.accumulator.runs.is_empty());
+    assert_eq!(sorter.session.buffer.active_bytes, usize::MAX);
+    let retained = {
+        let mut items = sorter.session.buffer.items.clone();
+        items.sort_unstable();
+        items
+    };
+    assert_eq!(retained, [1, 2]);
+}
+
 #[test]
 fn modeled_unkeyed_peak_includes_each_simultaneously_live_phase() {
     // Each row lists insertion storage, spill storage, retained workspace,

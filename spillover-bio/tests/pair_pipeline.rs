@@ -1,8 +1,9 @@
 //! Exercise paired-read sorting pipelines and error handling.
 
-use std::{cmp::Ordering, convert::Infallible, error::Error, num::NonZeroUsize};
+use std::{cmp::Ordering, convert::Infallible, error::Error};
 
 use spillover::{
+    FanIn,
     compare::Compare,
     merge::{MergeConfig, MergeError},
 };
@@ -114,7 +115,7 @@ impl CompatibleWith<DryIceCodec> for PairTotalLength {
 fn built_in_orders_survive_multi_pass_merge() -> TestResult {
     let input = input_pairs();
     let mut merge_config = MergeConfig::default();
-    merge_config.max_fan_in = NonZeroUsize::new(2).expect("nonzero fan-in");
+    merge_config.max_fan_in = FanIn::new(2).expect("fan-in must be at least two");
 
     macro_rules! check_order {
         ($builder:expr, $order:expr) => {{

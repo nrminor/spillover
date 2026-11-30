@@ -1,12 +1,9 @@
 //! Configure spill limits and inspect the resulting sorted stream.
 
-use std::{
-    io::{BufReader, BufWriter, Read, Write},
-    num::NonZeroUsize,
-};
+use std::io::{BufReader, BufWriter, Read, Write};
 
 use spillover::{
-    Builder, MergeConfig, Natural,
+    Builder, FanIn, MergeConfig, Natural,
     codec::{CodecWriter, DecodeRun, EncodeRun},
 };
 
@@ -76,7 +73,7 @@ impl EncodeRun<u64> for U64Codec {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut merge_config = MergeConfig::default();
-    merge_config.max_fan_in = NonZeroUsize::new(2).ok_or("fan-in must be non-zero")?;
+    merge_config.max_fan_in = FanIn::new(2).ok_or("fan-in must be at least two")?;
 
     let mut sorter = Builder::new()
         .order(Natural)

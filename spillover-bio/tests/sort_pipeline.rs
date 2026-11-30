@@ -6,14 +6,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     io::{self, Read, Write},
-    num::NonZeroUsize,
     ops::Add,
 };
 
 use dryice::SeqRecordLike;
 use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use spillover::{
-    SortedItemsError,
+    FanIn, SortedItemsError,
     chunk::{
         ChunkSorter, EstimateSortMemory, Sequential, SortMemory, SortMemorySummary,
         SummarizeSortInput,

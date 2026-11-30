@@ -20,8 +20,9 @@ use std::{
 };
 
 use dryice::{
-    DryIceError, DryIceReader, DryIceWriter, NameCodec, QualityCodec, RawAsciiCodec, RawNameCodec,
-    RawQualityCodec, RecordKey, SeqRecordLike, SequenceCodec,
+    DryIceError, DryIceReader, DryIceWriter, NameCodec, OmittedQualityCodec, QualityCodec,
+    RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey, SeqRecordLike, SequenceCodec,
+    TwoBitExactCodec, TwoBitLossyNCodec,
 };
 use spillover::codec::{
     Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
@@ -216,8 +217,10 @@ impl<S, Q, N> DryIceCodec<S, Q, N> {
 
     /// Omit quality scores entirely.
     ///
-    /// This configuration can read existing runs, but cannot encode temporary
-    /// runs: decoded records do not retain a quality score for each base.
+    /// This configuration cannot encode temporary runs. It can read raw
+    /// sequences from existing runs, but the built-in two-bit readers reject
+    /// omitted qualities because `DryIce` uses the quality length to decode the
+    /// original sequence length.
     #[must_use]
     pub fn omit_quality(self) -> DryIceCodec<S, dryice::OmittedQualityCodec, N> {
         self.quality_codec::<dryice::OmittedQualityCodec>()
@@ -419,13 +422,25 @@ pub struct ReaderAdapter<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> 
     positioned: bool,
 }
 
-impl<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> ReaderAdapter<R, S, Q, N, K> {
-    const fn new(reader: DryIceReader<R, S, Q, N, K>) -> Self {
+impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> ReaderAdapter<R, S, Q, N, K> {
+    fn open(
+        source: R,
+        open_reader: impl FnOnce(R) -> Result<DryIceReader<R, S, Q, N, K>, DryIceError>,
+    ) -> Result<Self, DryIceError> {
+        let uses_two_bit =
+            [TwoBitExactCodec::TYPE_TAG, TwoBitLossyNCodec::TYPE_TAG].contains(&S::TYPE_TAG);
+        if uses_two_bit && Q::TYPE_TAG == OmittedQualityCodec::TYPE_TAG {
+            return Err(DryIceError::InvalidReaderConfiguration(
+                "two-bit sequence decoding requires quality scores to recover the sequence length",
+            ));
+        }
+
+        let reader = open_reader(source)?;
         let record = DecodedRecord { reader };
-        Self {
+        Ok(Self {
             record,
             positioned: false,
-        }
+        })
     }
 }
 
@@ -479,8 +494,7 @@ impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for DryIceCodec<S, Q
     type Cursor<R: Read> = ReaderAdapter<R, S, Q, N, dryice::NoRecordKey>;
 
     fn cursor<R: Read>(&self, source: R) -> Result<Self::Cursor<R>, Self::Error> {
-        let reader = DryIceReader::with_codecs(source)?;
-        Ok(ReaderAdapter::new(reader))
+        ReaderAdapter::open(source, DryIceReader::with_codecs)
     }
 }
 
@@ -509,8 +523,7 @@ impl<K: RecordKey + Clone, S: SequenceCodec, Q: QualityCodec, N: NameCodec> Code
     type Cursor<R: Read> = ReaderAdapter<R, S, Q, N, K>;
 
     fn cursor<R: Read>(&self, source: R) -> Result<Self::Cursor<R>, Self::Error> {
-        let reader = DryIceReader::open(source)?;
-        Ok(ReaderAdapter::new(reader))
+        ReaderAdapter::open(source, DryIceReader::open)
     }
 }
 
@@ -571,6 +584,52 @@ mod tests {
         fn quality(&self) -> &[u8] {
             b"!"
         }
+    }
+
+    #[test]
+    fn two_bit_readers_reject_omitted_quality_before_reading() {
+        let source: &[u8] = &[];
+        let exact = DryIceCodec::new().two_bit_exact().omit_quality();
+        let lossy = DryIceCodec::new().two_bit_lossy_n().omit_quality();
+
+        for (configuration, result) in [
+            ("unkeyed exact", exact.cursor(source).err()),
+            ("unkeyed lossy", lossy.cursor(source).err()),
+            (
+                "keyed exact",
+                exact.with_illumina_key().keyed_cursor(source).err(),
+            ),
+            (
+                "keyed lossy",
+                lossy.with_illumina_key().keyed_cursor(source).err(),
+            ),
+        ] {
+            assert!(
+                matches!(result, Some(DryIceError::InvalidReaderConfiguration(_))),
+                "{configuration}: reject omitted quality before reading the header; got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_sequence_reader_preserves_sequence_with_omitted_quality() {
+        let original = SeqRecord::new(b"read", b"aCRN", b"!#5I");
+        let run = {
+            let mut writer = DryIceWriter::builder()
+                .inner(Vec::new())
+                .omit_quality()
+                .build();
+            writer
+                .write_record(&SeqRecordPartsAdapter(&original))
+                .expect("write the raw-sequence fixture with the native omitted-quality writer");
+            writer
+                .finish()
+                .expect("finish the native raw-sequence fixture with omitted quality")
+        };
+
+        let codec = DryIceCodec::new().omit_quality();
+        let decoded = decode_only_record(&codec, &run, "raw sequence with omitted quality");
+        assert_eq!(decoded, SeqRecord::new(b"read", b"aCRN", b""));
     }
 
     fn test_records() -> Vec<SeqRecord> {

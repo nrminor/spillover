@@ -149,8 +149,8 @@ impl<T, A: ContextualMemory<T>> MemoryQuery<'_, T, A> {
     }
 }
 
-// Contextual sessions maintain active_bytes as measured heap, unlike legacy
-// sessions where it can contain opaque item-size callback totals.
+// For modeled budgets based on inputs, active_bytes tracks measured heap use.
+// For an item-size threshold, it sums the sizes reported by the callback.
 pub(super) struct OwnedHeapReport<'a, T> {
     buffer: &'a OwnedBuffer<T>,
 }
