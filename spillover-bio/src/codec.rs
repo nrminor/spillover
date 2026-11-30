@@ -30,6 +30,73 @@ use spillover::codec::{
 
 use crate::record::{SeqRecord, SeqRecordParts};
 
+/// Opts a sequence, quality, and name codec combination into run encoding.
+///
+/// Implement this only when an accepted input survives a successful round trip
+/// with the codec's declared field transformations, and can be rewritten
+/// through repeated intermediate merges without further changes to those
+/// fields or supplied keys. This is not an assertion that the transformation
+/// preserves sort order.
+/// The built-in split-name adapter removes a first separator at the end of a
+/// name; other first separators and their nonempty descriptions are preserved.
+///
+/// Reading existing runs does not require this trait. Omitted qualities cannot
+/// be used for run encoding: raw sequences may fail to rewrite without quality
+/// bytes, while packed sequence decoding may lose the original length.
+///
+/// ```compile_fail
+/// use spillover::codec::EncodeRun;
+/// use spillover_bio::{DryIceCodec, SeqRecord};
+///
+/// fn requires_run_encoder<C: EncodeRun<SeqRecord>>(_: &C) {}
+/// let codec = DryIceCodec::new().omit_quality();
+/// requires_run_encoder(&codec);
+/// ```
+///
+/// A downstream codec author can opt in their own combination:
+///
+/// ```
+/// use dryice::{DryIceError, QualityCodec, RawAsciiCodec, RawNameCodec, RawQualityCodec};
+/// use spillover::codec::{Codec, EncodeRun};
+/// use spillover_bio::{codec::RunCompatibleWith, DryIceCodec, SeqRecord};
+///
+/// struct MyQuality;
+/// impl QualityCodec for MyQuality {
+///     const TYPE_TAG: [u8; 16] = *b"custom:qual:raw!";
+///     const LOSSY: bool = false;
+///     const IS_IDENTITY: bool = true;
+///     fn encode_into(value: &[u8], output: &mut Vec<u8>) -> Result<(), DryIceError> {
+///         RawQualityCodec::encode_into(value, output)
+///     }
+///     fn decode_into(value: &[u8], len: usize, output: &mut Vec<u8>) -> Result<(), DryIceError> {
+///         RawQualityCodec::decode_into(value, len, output)
+///     }
+/// }
+/// impl RunCompatibleWith<MyQuality, RawNameCodec> for RawAsciiCodec {}
+/// fn writable<C: EncodeRun<SeqRecord>>(_: &C) {}
+/// fn readable<C: Codec>(_: &C) {}
+/// let custom = DryIceCodec::new().quality_codec::<MyQuality>();
+/// writable(&custom);
+/// let omitted = DryIceCodec::new().omit_quality();
+/// readable(&omitted);
+/// ```
+pub trait RunCompatibleWith<Q: QualityCodec, N: NameCodec>: SequenceCodec {}
+
+macro_rules! compatible_names {
+    ($sequence:ty, $quality:ty) => {
+        impl RunCompatibleWith<$quality, RawNameCodec> for $sequence {}
+        impl RunCompatibleWith<$quality, dryice::SplitNameCodec> for $sequence {}
+        impl RunCompatibleWith<$quality, dryice::OmittedNameCodec> for $sequence {}
+    };
+}
+
+compatible_names!(RawAsciiCodec, RawQualityCodec);
+compatible_names!(RawAsciiCodec, dryice::BinnedQualityCodec);
+compatible_names!(dryice::TwoBitExactCodec, RawQualityCodec);
+compatible_names!(dryice::TwoBitExactCodec, dryice::BinnedQualityCodec);
+compatible_names!(dryice::TwoBitLossyNCodec, RawQualityCodec);
+compatible_names!(dryice::TwoBitLossyNCodec, dryice::BinnedQualityCodec);
+
 mod pair;
 pub use pair::{
     KeyedPairCursor, KeyedPairWriter, PairCodec, PairCodecError, PairCursor, PairWriter,
@@ -148,12 +215,18 @@ impl<S, Q, N> DryIceCodec<S, Q, N> {
     }
 
     /// Omit quality scores entirely.
+    ///
+    /// This configuration can read existing runs, but cannot encode temporary
+    /// runs: decoded records do not retain a quality score for each base.
     #[must_use]
     pub fn omit_quality(self) -> DryIceCodec<S, dryice::OmittedQualityCodec, N> {
         self.quality_codec::<dryice::OmittedQualityCodec>()
     }
 
     /// Use split name encoding (id + description stored separately).
+    ///
+    /// A first separator at the end of a name is removed on decoding. A
+    /// separator followed by a nonempty description is retained.
     #[must_use]
     pub fn split_names(self) -> DryIceCodec<S, Q, dryice::SplitNameCodec> {
         self.name_codec::<dryice::SplitNameCodec>()
@@ -411,8 +484,8 @@ impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for DryIceCodec<S, Q
     }
 }
 
-impl<R: SeqRecordParts + ?Sized, S: SequenceCodec, Q: QualityCodec, N: NameCodec> EncodeRun<R>
-    for DryIceCodec<S, Q, N>
+impl<R: SeqRecordParts + ?Sized, S: RunCompatibleWith<Q, N>, Q: QualityCodec, N: NameCodec>
+    EncodeRun<R> for DryIceCodec<S, Q, N>
 {
     type Writer<W: Write> = WriterAdapter<W, S, Q, N, dryice::NoRecordKey>;
 
@@ -455,7 +528,7 @@ impl<K: RecordKey + Clone, S: SequenceCodec, Q: QualityCodec, N: NameCodec> Keye
 impl<
     R: SeqRecordParts + ?Sized,
     K: RecordKey + Clone,
-    S: SequenceCodec,
+    S: RunCompatibleWith<Q, N>,
     Q: QualityCodec,
     N: NameCodec,
 > EncodeKeyedRun<R> for KeyedDryIceCodec<K, S, Q, N>
@@ -506,6 +579,172 @@ mod tests {
             SeqRecord::new(b"r2", b"TGCA", b"####"),
             SeqRecord::new(b"r3", b"AAAA", b"IIII"),
         ]
+    }
+
+    fn encode_record<C, R: ?Sized>(codec: &C, record: &R) -> Result<Vec<u8>, C::Error>
+    where
+        C: Codec + EncodeRun<R>,
+    {
+        let bytes = {
+            let mut bytes = Vec::new();
+            let mut writer = codec.writer(&mut bytes);
+            writer.write(record).and_then(|()| writer.finish())?;
+            bytes
+        };
+        Ok(bytes)
+    }
+
+    fn decode_only_record<C>(codec: &C, bytes: &[u8], context: &str) -> SeqRecord
+    where
+        C: Codec,
+        C::Error: std::fmt::Debug,
+        for<'a> C::Cursor<&'a [u8]>: TakeOwned<Owned = SeqRecord>,
+    {
+        let mut cursor = codec
+            .cursor(bytes)
+            .unwrap_or_else(|error| panic!("{context}: open the encoded run: {error:?}"));
+        let positioned = cursor
+            .advance()
+            .unwrap_or_else(|error| panic!("{context}: decode the first record: {error:?}"));
+        assert!(positioned, "{context}: expected one record, found none");
+
+        let output = cursor
+            .take_owned()
+            .unwrap_or_else(|error| panic!("{context}: take the decoded record: {error:?}"))
+            .unwrap_or_else(|| panic!("{context}: positioned cursor returned no record"));
+        let has_another = cursor
+            .advance()
+            .unwrap_or_else(|error| panic!("{context}: check for extra records: {error:?}"));
+        assert!(!has_another, "{context}: expected only one record");
+        output
+    }
+
+    fn assert_rewrites<S, Q, N>(
+        codec: DryIceCodec<S, Q, N>,
+        expected_name: &[u8],
+        expected_sequence: &[u8],
+        expected_quality: &[u8],
+    ) where
+        S: RunCompatibleWith<Q, N>,
+        Q: QualityCodec,
+        N: NameCodec,
+    {
+        let input = SeqRecord::new(b"read description", b"aCRN", b"!#5I");
+        let expected = SeqRecord::new(expected_name, expected_sequence, expected_quality);
+        let configuration = std::any::type_name::<DryIceCodec<S, Q, N>>();
+        let first_run = encode_record(&codec, &input)
+            .unwrap_or_else(|error| panic!("{configuration}: encode the original record: {error}"));
+
+        let rewritten_run = {
+            let mut cursor = codec.cursor(first_run.as_slice()).unwrap_or_else(|error| {
+                panic!("{configuration}: open the first run for borrowed rewriting: {error}")
+            });
+            let positioned = cursor.advance().unwrap_or_else(|error| {
+                panic!("{configuration}: decode the first record before rewriting: {error}")
+            });
+            assert!(positioned, "{configuration}: first run contains no record");
+
+            let bytes = cursor
+                .with_current(|record| {
+                    assert_eq!(
+                        own_record(record),
+                        expected,
+                        "{configuration}: first round must match declared transformation"
+                    );
+                    encode_record(&codec, record)
+                })
+                .and_then(Option::transpose)
+                .unwrap_or_else(|error| {
+                    panic!("{configuration}: rewrite the borrowed record: {error}")
+                })
+                .unwrap_or_else(|| panic!("{configuration}: no borrowed record to rewrite"));
+
+            let has_another = cursor.advance().unwrap_or_else(|error| {
+                panic!("{configuration}: check the first run for extra records: {error}")
+            });
+            assert!(
+                !has_another,
+                "{configuration}: first run has an extra record"
+            );
+            bytes
+        };
+
+        let context = format!("{configuration}: borrowed rewrite");
+        let second = decode_only_record(&codec, &rewritten_run, &context);
+        assert_eq!(
+            second, expected,
+            "{configuration}: borrowed rewriting must preserve transformed fields"
+        );
+    }
+
+    #[test]
+    fn builtin_run_codecs_survive_rewriting() {
+        macro_rules! check_sequence {
+            ($codec:expr, $sequence:expr) => {
+                assert_rewrites($codec, b"read description", $sequence, b"!#5I");
+                assert_rewrites(
+                    $codec.binned_quality(),
+                    b"read description",
+                    $sequence,
+                    b"!'7I",
+                );
+                assert_rewrites(
+                    $codec.split_names(),
+                    b"read description",
+                    $sequence,
+                    b"!#5I",
+                );
+                assert_rewrites(
+                    $codec.binned_quality().split_names(),
+                    b"read description",
+                    $sequence,
+                    b"!'7I",
+                );
+                assert_rewrites($codec.omit_names(), b"", $sequence, b"!#5I");
+                assert_rewrites(
+                    $codec.binned_quality().omit_names(),
+                    b"",
+                    $sequence,
+                    b"!'7I",
+                );
+            };
+        }
+        check_sequence!(DryIceCodec::new(), b"aCRN");
+        check_sequence!(DryIceCodec::new().two_bit_exact(), b"ACRN");
+        check_sequence!(DryIceCodec::new().two_bit_lossy_n(), b"ACNN");
+    }
+
+    #[test]
+    fn split_name_separator_transform_is_stable() {
+        let codec = DryIceCodec::new().split_names();
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"read", b"read"),
+            (b"read ", b"read"),
+            (b"read  ", b"read  "),
+            (b"read description", b"read description"),
+            (b" ", b""),
+        ];
+        for (input_name, expected_name) in cases {
+            let input = SeqRecord::new(input_name, b"AC", b"!!");
+            let expected = SeqRecord::new(expected_name, b"AC", b"!!");
+            let round_trip = |record: &SeqRecord, round| {
+                let context = format!("split name {input_name:?}, {round}");
+                let run = encode_record(&codec, record)
+                    .unwrap_or_else(|error| panic!("{context}: encode the record: {error}"));
+                decode_only_record(&codec, &run, &context)
+            };
+
+            let first = round_trip(&input, "original write");
+            assert_eq!(
+                first, expected,
+                "split name {input_name:?} after the first read"
+            );
+            let second = round_trip(&first, "rewrite");
+            assert_eq!(
+                second, expected,
+                "split name {input_name:?} after rewriting"
+            );
+        }
     }
 
     #[test]

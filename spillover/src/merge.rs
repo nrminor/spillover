@@ -127,14 +127,20 @@ pub struct MergeConfig {
 type RunReader = BufReader<std::fs::File>;
 pub(crate) type RunWriterStream = BufWriter<std::fs::File>;
 
+fn write_and_flush_run<W: std::io::Write, E>(
+    destination: W,
+    capacity: usize,
+    encode: impl FnOnce(&mut BufWriter<W>) -> MergeResult<(), E>,
+) -> MergeResult<(), E> {
+    let mut transport = BufWriter::with_capacity(capacity, destination);
+    encode(&mut transport)
+        .and_then(|()| std::io::Write::flush(&mut transport).map_err(MergeError::Io))
+}
+
 impl MergeConfig {
     fn run_reader<CE>(&self, run: &SortedRun) -> MergeResult<RunReader, CE> {
         let file = run.reopen().map_err(MergeError::Io)?;
         Ok(BufReader::with_capacity(self.read_buffer_bytes, file))
-    }
-
-    fn run_writer(&self, file: std::fs::File) -> RunWriterStream {
-        BufWriter::with_capacity(self.write_buffer_bytes, file)
     }
 }
 
@@ -226,15 +232,14 @@ where
     {
         let named = self.create_temp_file()?;
         let file = named.reopen().map_err(MergeError::Io)?;
-        let mut run_writer = self.config.run_writer(file);
-        let mut writer = self.codec.writer(&mut run_writer);
-
-        for item in items {
-            writer.write(item).map_err(MergeError::Codec)?;
-        }
-
-        CodecWriter::<T>::finish(writer).map_err(MergeError::Codec)?;
-        std::io::Write::flush(&mut run_writer).map_err(MergeError::Io)?;
+        write_and_flush_run(file, self.config.write_buffer_bytes, |transport| {
+            let mut writer = self.codec.writer(transport);
+            items
+                .iter()
+                .try_for_each(|item| writer.write(item))
+                .and_then(|()| writer.finish())
+                .map_err(MergeError::Codec)
+        })?;
 
         Ok(SortedRun {
             path: named.into_temp_path(),
@@ -291,11 +296,11 @@ where
     {
         let named = self.create_temp_file()?;
         let file = named.reopen().map_err(MergeError::Io)?;
-        let mut run_writer = self.config.run_writer(file);
-        let mut writer = self.codec.keyed_writer(&mut run_writer);
-        write(&mut writer)?;
-        writer.finish().map_err(MergeError::Codec)?;
-        std::io::Write::flush(&mut run_writer).map_err(MergeError::Io)?;
+        write_and_flush_run(file, self.config.write_buffer_bytes, |transport| {
+            let mut writer = self.codec.keyed_writer(transport);
+            write(&mut writer)?;
+            writer.finish().map_err(MergeError::Codec)
+        })?;
 
         Ok(SortedRun {
             path: named.into_temp_path(),
@@ -335,15 +340,14 @@ impl<C: Codec, Cmp> RunMerger<C, Cmp> {
     {
         let named = self.create_temp_file()?;
         let file = named.reopen().map_err(MergeError::Io)?;
-        let mut run_writer = self.config.run_writer(file);
-        let mut writer = self.codec.writer(&mut run_writer);
-
-        for item in items {
-            writer.write(&item).map_err(MergeError::Codec)?;
-        }
-
-        writer.finish().map_err(MergeError::Codec)?;
-        std::io::Write::flush(&mut run_writer).map_err(MergeError::Io)?;
+        write_and_flush_run(file, self.config.write_buffer_bytes, |transport| {
+            let mut writer = self.codec.writer(transport);
+            items
+                .into_iter()
+                .try_for_each(|item| writer.write(&item))
+                .and_then(|()| writer.finish())
+                .map_err(MergeError::Codec)
+        })?;
 
         Ok(SortedRun {
             path: named.into_temp_path(),
@@ -376,14 +380,14 @@ impl<C: Codec, Cmp> RunMerger<C, Cmp> {
     {
         let named = self.create_temp_file()?;
         let file = named.reopen().map_err(MergeError::Io)?;
-        let mut run_writer = self.config.run_writer(file);
-        let mut writer = self.codec.writer(&mut run_writer);
-        let execution = Execution::new(self, runs);
-        execution
-            .visit_items(|record| writer.write(record))
-            .map_err(intermediate_error)?;
-        writer.finish().map_err(MergeError::Codec)?;
-        std::io::Write::flush(&mut run_writer).map_err(MergeError::Io)?;
+        write_and_flush_run(file, self.config.write_buffer_bytes, |transport| {
+            let mut writer = self.codec.writer(transport);
+            let execution = Execution::new(self, runs);
+            execution
+                .visit_items(|record| writer.write(record))
+                .map_err(intermediate_error)?;
+            writer.finish().map_err(MergeError::Codec)
+        })?;
         Ok(SortedRun {
             path: named.into_temp_path(),
         })
@@ -681,24 +685,24 @@ where
             None => tempfile::NamedTempFile::new()?,
         };
         let file = named.reopen().map_err(MergeError::Io)?;
-        let mut run_writer = self.config.run_writer(file);
-        let mut writer = self.codec.keyed_writer(&mut run_writer);
-        let mut execution = Execution::new(self, runs);
-        loop {
-            let delivered = execution
-                .next_with(|state, winner| {
-                    state.with_record(winner, |record| {
-                        let entry = crate::key::Keyed::trusted(record, &winner.key);
-                        writer.write_keyed(entry)
+        write_and_flush_run(file, self.config.write_buffer_bytes, |transport| {
+            let mut writer = self.codec.keyed_writer(transport);
+            let mut execution = Execution::new(self, runs);
+            loop {
+                let delivered = execution
+                    .next_with(|state, winner| {
+                        state.with_record(winner, |record| {
+                            let entry = crate::key::Keyed::trusted(record, &winner.key);
+                            writer.write_keyed(entry)
+                        })
                     })
-                })
-                .map_err(intermediate_error)?;
-            if delivered.is_none() {
-                break;
+                    .map_err(intermediate_error)?;
+                if delivered.is_none() {
+                    break;
+                }
             }
-        }
-        writer.finish().map_err(MergeError::Codec)?;
-        std::io::Write::flush(&mut run_writer).map_err(MergeError::Io)?;
+            writer.finish().map_err(MergeError::Codec)
+        })?;
         Ok(SortedRun {
             path: named.into_temp_path(),
         })
@@ -1068,6 +1072,144 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy)]
+    enum TransportFailure {
+        None,
+        WriteAfter(usize),
+        Flush,
+    }
+
+    struct DirectWriter<W: Write>(W);
+
+    impl<W: Write> CodecWriter<u64> for DirectWriter<W> {
+        type Error = std::io::Error;
+
+        fn write(&mut self, item: &u64) -> Result<(), Self::Error> {
+            self.0.write_all(&item.to_le_bytes())
+        }
+
+        fn finish(self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    fn encode_test_run(destination: &mut impl Write) -> MergeResult<(), std::io::Error> {
+        let mut writer = DirectWriter(destination);
+        writer
+            .write(&7)
+            .and_then(|()| writer.finish())
+            .map_err(MergeError::Codec)
+    }
+
+    struct ShortDestination {
+        bytes: Vec<u8>,
+        failure: TransportFailure,
+    }
+
+    impl Write for ShortDestination {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if matches!(self.failure, TransportFailure::WriteAfter(limit) if self.bytes.len() >= limit)
+            {
+                return Err(std::io::Error::other("outer write failed"));
+            }
+            let accepted = bytes.len().min(3);
+            self.bytes.extend_from_slice(&bytes[..accepted]);
+            Ok(accepted)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if matches!(self.failure, TransportFailure::Flush) {
+                return Err(std::io::Error::other("outer flush failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn transport_completes_short_writes_and_classifies_outer_failures() {
+        for failure in [
+            TransportFailure::None,
+            TransportFailure::WriteAfter(3),
+            TransportFailure::Flush,
+        ] {
+            let (result, bytes) = {
+                let mut destination = ShortDestination {
+                    bytes: Vec::new(),
+                    failure,
+                };
+                let result = write_and_flush_run(&mut destination, 64, encode_test_run);
+                (result, destination.bytes)
+            };
+
+            match failure {
+                TransportFailure::None => {
+                    result.expect("complete all short transport writes");
+                    assert_eq!(bytes, 7_u64.to_le_bytes(), "preserve every encoded byte");
+                }
+                TransportFailure::WriteAfter(_) | TransportFailure::Flush => {
+                    let expected = if matches!(failure, TransportFailure::WriteAfter(_)) {
+                        "outer write failed"
+                    } else {
+                        "outer flush failed"
+                    };
+                    assert!(
+                        matches!(result, Err(MergeError::Io(error)) if error.to_string() == expected),
+                        "outer transport failure must retain its I/O classification"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transport_failure_during_encoding_remains_a_codec_error() {
+        let mut destination = ShortDestination {
+            bytes: Vec::new(),
+            failure: TransportFailure::WriteAfter(0),
+        };
+        let result = write_and_flush_run(&mut destination, 0, encode_test_run);
+        assert!(
+            matches!(result, Err(MergeError::Codec(error)) if error.to_string() == "outer write failed"),
+            "transport failure encountered by codec must remain a codec error"
+        );
+    }
+
+    #[test]
+    fn temporary_file_creation_and_lazy_reopen_errors_are_io() {
+        let directory = tempfile::tempdir().expect("create directory for temporary file failures");
+        let missing = directory.path().join("missing");
+        let config = MergeConfig {
+            temp_dir: Some(missing),
+            ..MergeConfig::default()
+        };
+        let merger = RunMerger::new(U64Codec, Natural, config);
+        assert!(
+            matches!(merger.spill_sorted([7_u64]), Err(MergeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound),
+            "missing temporary directory must fail during creation"
+        );
+
+        let config = MergeConfig {
+            temp_dir: Some(directory.path().to_path_buf()),
+            ..MergeConfig::default()
+        };
+        let merger = RunMerger::new(U64Codec, Natural, config);
+        let run = merger
+            .spill_sorted([7_u64])
+            .expect("create run for reopen failure");
+        std::fs::remove_file(&run.path).expect("remove run before lazy reopen");
+        let mut output = merger.merge(vec![run]).expect("construct lazy merge");
+        assert!(
+            matches!(output.next(), Some(Err(MergeError::Io(error))) if error.kind() == std::io::ErrorKind::NotFound),
+            "missing run must fail on lazy reopen"
+        );
+        assert!(
+            output.next().is_none(),
+            "reopen failure must terminate the merge"
+        );
+        let entries = std::fs::read_dir(directory.path()).expect("inspect temporary directory");
+        assert_eq!(entries.count(), 0, "run path must be cleaned up");
+    }
 
     #[test]
     fn buffer_error_preserves_display_and_source() {

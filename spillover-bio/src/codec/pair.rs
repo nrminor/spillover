@@ -9,7 +9,7 @@ use spillover::codec::{
 };
 use spillover::key::Keyed;
 
-use super::{DryIceCodec, KeyedDryIceCodec, WriterAdapter};
+use super::{DryIceCodec, KeyedDryIceCodec, RunCompatibleWith, WriterAdapter};
 use crate::record::{ReadPair, SeqRecord, SeqRecordParts};
 
 /// Frames consecutive dryice records as pairs. Block sizes count physical reads.
@@ -279,8 +279,8 @@ where
     }
 }
 
-impl<R: SeqRecordParts, S: SequenceCodec, Q: QualityCodec, N: NameCodec> EncodeRun<ReadPair<R>>
-    for PairCodec<DryIceCodec<S, Q, N>>
+impl<R: SeqRecordParts, S: RunCompatibleWith<Q, N>, Q: QualityCodec, N: NameCodec>
+    EncodeRun<ReadPair<R>> for PairCodec<DryIceCodec<S, Q, N>>
 {
     type Writer<W: Write> = PairWriter<<DryIceCodec<S, Q, N> as EncodeRun<R>>::Writer<W>>;
 
@@ -318,7 +318,7 @@ impl<W: Write, R: SeqRecordParts, K: RecordKey, S: SequenceCodec, Q: QualityCode
 impl<
     R: SeqRecordParts,
     K: RecordKey + Clone + PartialEq,
-    S: SequenceCodec,
+    S: RunCompatibleWith<Q, N>,
     Q: QualityCodec,
     N: NameCodec,
 > EncodeKeyedRun<ReadPair<R>> for PairCodec<KeyedDryIceCodec<K, S, Q, N>>

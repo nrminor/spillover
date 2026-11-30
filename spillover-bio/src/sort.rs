@@ -105,7 +105,7 @@ mod sealed {
     /// `NeedsCodec` yields the raw (no-encoding) default;
     /// `HasCodec` passes through the configured choice.
     pub trait ResolveCodec {
-        type S: dryice::SequenceCodec + Copy + 'static;
+        type S: crate::codec::RunCompatibleWith<Self::Q, Self::N> + Copy + 'static;
         type Q: dryice::QualityCodec + Copy + 'static;
         type N: dryice::NameCodec + Copy + 'static;
 
@@ -680,7 +680,7 @@ impl sealed::ResolveCodec for NeedsCodec {
 
 impl<S, Q, N> sealed::ResolveCodec for HasCodec<S, Q, N>
 where
-    S: SequenceCodec + Copy + 'static,
+    S: crate::codec::RunCompatibleWith<Q, N> + Copy + 'static,
     Q: QualityCodec + Copy + 'static,
     N: NameCodec + Copy + 'static,
 {
