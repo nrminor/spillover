@@ -6,11 +6,12 @@ use dryice::{NameCodec, QualityCodec, SequenceCodec};
 use spillover::{SortedItemsError, compare::Compare};
 use spillover_bio::{
     codec::{DecodedRecord, DryIceCodec},
-    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts},
+    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{
         Builder as ExternalBuilder, CompatibleWith, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER,
-        LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER,
-        PAIRED_END_ORDER, Reverse, UnkeyedSequenceOrder,
+        LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER, PAIR_LENGTHS_ORDER, PAIR_NAME_ORDER,
+        PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER, Reverse,
+        UnkeyedSequenceOrder,
         in_memory::{Builder, InMemory},
     },
 };
@@ -26,6 +27,64 @@ fn fixture() -> Vec<SeqRecord> {
         read("b", "A"),
         read("d", "G"),
     ]
+}
+
+#[test]
+fn tolerant_memory_builds_infer_all_builtin_inputs() {
+    let _exact = Builder::new()
+        .sort_by(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans())
+        .build();
+    let _name = Builder::new()
+        .sort_by(PAIR_NAME_ORDER.allow_orphans())
+        .build();
+    let _quality = Builder::new()
+        .sort_by(PAIR_QUALITY_ORDER.allow_orphans())
+        .build();
+    let _length = Builder::new()
+        .sort_by(PAIR_LENGTHS_ORDER.allow_orphans())
+        .build();
+    let _packed = Builder::new()
+        .sort_by(ILLUMINA_PAIR_ORDER.allow_orphans())
+        .build();
+    let _reverse = Builder::new()
+        .sort_by(Reverse(Reverse(ILLUMINA_PAIR_ORDER.allow_orphans())))
+        .build();
+}
+
+struct OptionalPrimaryName;
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OptionalPrimaryName {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_name = left.r1().name();
+        let right_name = right.r1().name();
+        left_name.cmp(right_name)
+    }
+}
+
+impl CompatibleWith<InMemory> for OptionalPrimaryName {
+    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
+}
+
+#[test]
+fn borrowed_optional_pairs_sort_in_place_without_filtering() {
+    let a = SeqRecordView::new(b"a", b"A", b"!");
+    let b = SeqRecordView::new(b"b", b"C", b"#");
+    let c = SeqRecordView::new(b"c", b"G", b"$");
+    let pair = ReadPair::from_optional_mates(Some(b), Some(c)).expect("pair");
+    let single = ReadPair::from_optional_mates(None, Some(a)).expect("single");
+    let mut units = [pair, single];
+    Builder::new()
+        .sort_by(PAIR_NAME_ORDER.allow_orphans())
+        .sort_slice(&mut units);
+    assert_eq!(units[0].r1().name(), b"a");
+    assert_eq!(units[0].r2(), &None);
+    assert_eq!(units[1].r1().name(), b"b");
+    assert_eq!(units[1].r2().as_ref().expect("mate").name(), b"c");
+    let _custom = Builder::new().sort_by(OptionalPrimaryName).build();
+    Builder::new()
+        .sort_by(Reverse(OptionalPrimaryName))
+        .sort_slice(&mut units);
+    assert_eq!(units[0].r1().name(), b"b");
 }
 
 #[test]

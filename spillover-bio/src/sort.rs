@@ -40,9 +40,9 @@ use crate::{
 pub mod in_memory;
 mod pair;
 pub use pair::{
-    ILLUMINA_250_PAIR_ORDER, ILLUMINA_PAIR_ORDER, PAIR_LENGTHS_ORDER, PAIR_NAME_ORDER,
-    PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder, PairNameOrder,
-    PairQualityOrder, PairSequenceExactOrder, PairSequenceOrder,
+    ILLUMINA_250_PAIR_ORDER, ILLUMINA_PAIR_ORDER, OrphanTolerant, PAIR_LENGTHS_ORDER,
+    PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder,
+    PairNameOrder, PairQualityOrder, PairSequenceExactOrder, PairSequenceOrder,
 };
 use sealed::{Framing, RunShape};
 
@@ -234,6 +234,25 @@ mod sealed {
 pub trait CompatibleWith<C> {
     /// Canonical owned item for this configuration.
     type Input;
+}
+
+macro_rules! orphan_memory_compatibility {
+    ($($order:ty),+ $(,)?) => {$ (
+        impl CompatibleWith<in_memory::InMemory> for OrphanTolerant<$order> {
+            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
+        }
+    )+};
+}
+
+orphan_memory_compatibility!(
+    PairSequenceExactOrder,
+    PairNameOrder,
+    PairQualityOrder,
+    PairLengthsOrder
+);
+
+impl<const N: usize> CompatibleWith<in_memory::InMemory> for OrphanTolerant<PairSequenceOrder<N>> {
+    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
 }
 
 // ── Keyed sort orders ────────────────────────────────────

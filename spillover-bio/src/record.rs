@@ -20,13 +20,14 @@ use spillover::sorter::{
     Buffer, BufferError, BufferMemory, ChunkBuffer, EstimateBufferMemory, StageInput,
 };
 
-/// Two caller-supplied mates kept together in R1, R2 order.
+/// A leading read and its associated mate, kept together.
 ///
 /// Construction does not check biological identity or discover missing mates.
+/// With an optional mate, a lone R2 becomes the leading read returned by `r1`.
 #[derive(Debug, Clone, PartialEq, Eq, GetSize)]
-pub struct ReadPair<R> {
+pub struct ReadPair<R, M = R> {
     r1: R,
-    r2: R,
+    r2: M,
 }
 
 impl<R> ReadPair<R> {
@@ -36,24 +37,6 @@ impl<R> ReadPair<R> {
         Self { r1, r2 }
     }
 
-    /// Borrow the first mate.
-    #[must_use]
-    pub const fn r1(&self) -> &R {
-        &self.r1
-    }
-
-    /// Borrow the second mate.
-    #[must_use]
-    pub const fn r2(&self) -> &R {
-        &self.r2
-    }
-
-    /// Recover both mates in their original order.
-    #[must_use]
-    pub fn into_mates(self) -> (R, R) {
-        (self.r1, self.r2)
-    }
-
     /// Validate this pair using application-defined rules.
     ///
     /// # Errors
@@ -61,6 +44,59 @@ impl<R> ReadPair<R> {
     /// Returns the error produced by the supplied validator.
     pub fn validate_with<E>(&self, validate: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
         validate(self)
+    }
+}
+
+impl<R> ReadPair<R, Option<R>> {
+    /// Assemble already-associated optional mates, returning `None` for no reads.
+    ///
+    /// A lone R2 becomes the leading read; its fields are not changed.
+    /// Parsing and mate association remain the application's responsibility.
+    ///
+    /// ```
+    /// use spillover_bio::{InMemoryBuilder, ReadPair, SeqRecord, sort::ILLUMINA_PAIR_ORDER};
+    /// let first = SeqRecord::new("r1", "AC", "!!");
+    /// let unit = ReadPair::from_optional_mates(Some(first), None).unwrap();
+    /// let order = ILLUMINA_PAIR_ORDER.allow_orphans();
+    /// let mut sorter = InMemoryBuilder::new().sort_by(order).build();
+    /// sorter.push(unit).unwrap();
+    /// let reads: Vec<_> = sorter.finish().collect::<Result<_, _>>().unwrap();
+    /// assert_eq!(reads.len(), 1);
+    /// ```
+    #[must_use]
+    pub fn from_optional_mates(r1: Option<R>, r2: Option<R>) -> Option<Self> {
+        match (r1, r2) {
+            (Some(first), second) => Some(Self::with_optional_mate(first, second)),
+            (None, Some(second)) => Some(Self::with_optional_mate(second, None)),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) const fn with_optional_mate(first: R, second: Option<R>) -> Self {
+        Self {
+            r1: first,
+            r2: second,
+        }
+    }
+}
+
+impl<R, M> ReadPair<R, M> {
+    /// Borrow the leading read.
+    #[must_use]
+    pub const fn r1(&self) -> &R {
+        &self.r1
+    }
+
+    /// Borrow the second mate.
+    #[must_use]
+    pub const fn r2(&self) -> &M {
+        &self.r2
+    }
+
+    /// Recover the leading read and second slot.
+    #[must_use]
+    pub fn into_mates(self) -> (R, M) {
+        (self.r1, self.r2)
     }
 }
 

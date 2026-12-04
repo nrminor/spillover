@@ -35,6 +35,40 @@ pub struct PairQualityOrder;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PairLengthsOrder;
 
+/// An opt-in built-in pair order for pairs and single surviving reads.
+///
+/// The leading read is compared first within each field; an absent second
+/// read sorts before a present one. This is not a global singles-first order.
+#[derive(Debug, Clone, Copy)]
+pub struct OrphanTolerant<O>(O);
+
+macro_rules! allow_orphans {
+    ($($order:ty),+ $(,)?) => {$ (
+        impl $order {
+            /// Accept nonempty pairs with an optional second read.
+            #[must_use]
+            pub const fn allow_orphans(self) -> OrphanTolerant<Self> {
+                OrphanTolerant(self)
+            }
+        }
+    )+};
+}
+
+allow_orphans!(
+    PairSequenceExactOrder,
+    PairNameOrder,
+    PairQualityOrder,
+    PairLengthsOrder
+);
+
+impl<const N: usize> PairSequenceOrder<N> {
+    /// Accept nonempty pairs with an optional second read.
+    #[must_use]
+    pub const fn allow_orphans(self) -> OrphanTolerant<Self> {
+        OrphanTolerant(self)
+    }
+}
+
 /// Pair sequence order with a 38-byte packed R1 key.
 pub const ILLUMINA_PAIR_ORDER: PairSequenceOrder<38> = PairSequenceOrder;
 /// Pair sequence order with a 64-byte packed R1 key.
@@ -123,6 +157,123 @@ impl<const N: usize, R: SeqRecordParts> Compare<ReadPair<R>> for PairSequenceOrd
 
 impl<const N: usize, R: SeqRecordParts> EstimateKeyMemory<ReadPair<R>> for PairSequenceOrder<N> {
     fn estimate_key_memory(&self, _: &ReadPair<R>) -> KeyMemory {
+        KeyMemory::NONE
+    }
+}
+
+type ExactFields<'a> = (
+    &'a [u8],
+    Option<&'a [u8]>,
+    &'a [u8],
+    Option<&'a [u8]>,
+    &'a [u8],
+    Option<&'a [u8]>,
+);
+
+impl OrphanTolerant<PairSequenceExactOrder> {
+    fn fields<R: SeqRecordParts>(unit: &ReadPair<R, Option<R>>) -> ExactFields<'_> {
+        let first = unit.r1();
+        let second = unit.r2().as_ref();
+        let first_sequence = first.sequence();
+        let second_sequence = second.map(SeqRecordParts::sequence);
+        let first_quality = first.quality();
+        let second_quality = second.map(SeqRecordParts::quality);
+        let first_name = first.name();
+        let second_name = second.map(SeqRecordParts::name);
+        (
+            first_sequence,
+            second_sequence,
+            first_quality,
+            second_quality,
+            first_name,
+            second_name,
+        )
+    }
+}
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanTolerant<PairSequenceExactOrder> {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_fields = Self::fields(left);
+        let right_fields = Self::fields(right);
+        left_fields.cmp(&right_fields)
+    }
+}
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanTolerant<PairNameOrder> {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_fields = (
+            left.r1().name(),
+            left.r2().as_ref().map(SeqRecordParts::name),
+        );
+        let right_fields = (
+            right.r1().name(),
+            right.r2().as_ref().map(SeqRecordParts::name),
+        );
+        left_fields.cmp(&right_fields)
+    }
+}
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanTolerant<PairQualityOrder> {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_fields = (
+            left.r1().quality(),
+            left.r2().as_ref().map(SeqRecordParts::quality),
+        );
+        let right_fields = (
+            right.r1().quality(),
+            right.r2().as_ref().map(SeqRecordParts::quality),
+        );
+        left_fields.cmp(&right_fields)
+    }
+}
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanTolerant<PairLengthsOrder> {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_fields = (
+            left.r1().sequence().len(),
+            left.r2().as_ref().map(|record| record.sequence().len()),
+        );
+        let right_fields = (
+            right.r1().sequence().len(),
+            right.r2().as_ref().map(|record| record.sequence().len()),
+        );
+        left_fields.cmp(&right_fields)
+    }
+}
+
+impl<const N: usize> KeyedOrder for OrphanTolerant<PairSequenceOrder<N>> {
+    type StoredKey = PackedSequenceKey<N>;
+
+    fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
+        left.cmp(right)
+    }
+}
+
+impl<const N: usize, R: SeqRecordParts> DeriveKey<ReadPair<R, Option<R>>>
+    for OrphanTolerant<PairSequenceOrder<N>>
+{
+    fn derive_key(&self, unit: &ReadPair<R, Option<R>>) -> Self::StoredKey {
+        let sequence = unit.r1().sequence();
+        PackedSequenceKey::from_sequence(sequence)
+    }
+}
+
+impl<const N: usize, R: SeqRecordParts> Compare<ReadPair<R, Option<R>>>
+    for OrphanTolerant<PairSequenceOrder<N>>
+{
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_key = self.derive_key(left);
+        let right_key = self.derive_key(right);
+        let primary = self.compare_keys(&left_key, &right_key);
+        let exact = PAIR_SEQUENCE_EXACT_ORDER.allow_orphans();
+        primary.then_with(|| exact.compare(left, right))
+    }
+}
+
+impl<const N: usize, R: SeqRecordParts> EstimateKeyMemory<ReadPair<R, Option<R>>>
+    for OrphanTolerant<PairSequenceOrder<N>>
+{
+    fn estimate_key_memory(&self, _: &ReadPair<R, Option<R>>) -> KeyMemory {
         KeyMemory::NONE
     }
 }
