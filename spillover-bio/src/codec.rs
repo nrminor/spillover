@@ -98,7 +98,9 @@ compatible_names!(dryice::TwoBitExactCodec, dryice::BinnedQualityCodec);
 compatible_names!(dryice::TwoBitLossyNCodec, RawQualityCodec);
 compatible_names!(dryice::TwoBitLossyNCodec, dryice::BinnedQualityCodec);
 
+mod orphan;
 mod pair;
+pub use orphan::{OrphanPairCodec, OrphanPairCodecError};
 pub use pair::{
     KeyedPairCursor, KeyedPairWriter, PairCodec, PairCodecError, PairCursor, PairWriter,
 };
