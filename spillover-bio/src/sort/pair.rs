@@ -39,6 +39,40 @@ pub struct PairLengthsOrder;
 ///
 /// The leading read is compared first within each field; an absent second
 /// read sorts before a present one. This is not a global singles-first order.
+///
+/// Strict sorters reject optional mates.
+/// ```compile_fail
+/// use spillover_bio::{Builder, ReadPair, SeqRecord};
+/// let mut s = Builder::new().sort_by_illumina_pairs().build();
+/// s.push(ReadPair::from_optional_mates(Some(SeqRecord::new("r", "A", "!")), None).unwrap()).unwrap();
+/// ```
+/// The tolerant shape requires a nonoptional leading read.
+/// ```compile_fail
+/// use spillover_bio::{Builder, ReadPair, SeqRecord, sort::ILLUMINA_PAIR_ORDER};
+/// let mut s = Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()).build();
+/// s.push(ReadPair::from_mates(None::<SeqRecord>, None)).unwrap();
+/// ```
+/// Pair units cannot use the single-read arena.
+/// ```compile_fail
+/// use spillover_bio::{InMemoryBuilder, SeqRecordArena, sort::ILLUMINA_PAIR_ORDER};
+/// let mut a = SeqRecordArena::new();
+/// let _s = InMemoryBuilder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()).arena(&mut a).build();
+/// ```
+/// Pair units cannot use single-read deduplication.
+/// ```compile_fail
+/// use spillover_bio::{Builder, sort::ILLUMINA_PAIR_ORDER};
+/// let _s = Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()).dedup_by_sequence().build();
+/// ```
+/// Keyed tolerant sorting accepts raw codecs only.
+/// ```compile_fail
+/// use spillover_bio::{Builder, DryIceCodec, sort::ILLUMINA_PAIR_ORDER};
+/// let _s = Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()).codec(DryIceCodec::new().two_bit_exact()).build();
+/// ```
+/// Unkeyed tolerant sorting accepts raw codecs only.
+/// ```compile_fail
+/// use spillover_bio::{Builder, DryIceCodec, sort::PAIR_NAME_ORDER};
+/// let _s = Builder::new().sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans()).codec(DryIceCodec::new().two_bit_exact()).build();
+/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct OrphanTolerant<O>(O);
 

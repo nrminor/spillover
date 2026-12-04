@@ -12,7 +12,7 @@ constants remain in `sort`. `Builder` spills to disk, while
 - [`05_codec_compaction.rs`](./05_codec_compaction.rs): dryice codec options (`two_bit_exact`, `binned_quality`, `split_names`).
 - [`06_alternate_orders.rs`](./06_alternate_orders.rs): name sorting, length sorting, and reversed sequence order.
 - [`07_arena_backed_ingest.rs`](./07_arena_backed_ingest.rs): borrowed input views, arena loan release before output consumption, and borrowed output through `SeqRecordSink`.
-- [`08_sort_read_pairs.rs`](./08_sort_read_pairs.rs): assemble whole pairs, spill with a one-pair limit, and consume sorted pairs without exchanging R1/R2 roles.
+- [`08_sort_read_pairs.rs`](./08_sort_read_pairs.rs): strict pairs, orphan-tolerant sorting, and custom orders.
 - [`09_in_memory_sorting.rs`](./09_in_memory_sorting.rs): sort and compact existing collections, transfer a Vec into a push/finish sorter, traverse arena views, reuse arena capacity, and sort whole pairs without temporary files.
 
 Run against the local workspace code, rather than the crates.io release:

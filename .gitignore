@@ -97,6 +97,7 @@
 !/spillover-bio/tests/pair_ordering.rs
 !/spillover-bio/tests/pair_codec.rs
 !/spillover-bio/tests/orphan_codec.rs
+!/spillover-bio/tests/orphan_pipeline.rs
 !/spillover-bio/tests/pair_pipeline.rs
 !/spillover-bio/tests/in_memory.rs
 !/spillover-bio/tests/in_memory_lifecycle.rs

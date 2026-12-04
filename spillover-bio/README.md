@@ -54,6 +54,27 @@ not validate identity. Optional `pair.validate_with(callback)` borrows the pair
 and preserves the application's error type. Sorting and decoding never invoke it.
 Do not use `zip` to silently truncate unequal input streams.
 
+Use `.allow_orphans()` to sort complete pairs and single reads together:
+
+```rust
+use spillover_bio::{Builder, ReadPair, SeqRecord, sort::ILLUMINA_PAIR_ORDER};
+
+let order = ILLUMINA_PAIR_ORDER.allow_orphans();
+let mut sorter = Builder::new().sort_by(order).build();
+let first = SeqRecord::new("read/1", "AC", "!!");
+let unit = ReadPair::from_optional_mates(Some(first), None);
+if let Some(unit) = unit {
+    sorter.push(unit)?;
+}
+let output = sorter.finish()?;
+for result in output {
+    let (read, optional_mate) = result?.into_mates();
+}
+```
+
+Complete pairs stay together; a lone R2 becomes the leading read.
+Orphan-tolerant disk sorting supports raw codecs only.
+
 `sort_by_pair_sequence_exact()` compares `(seq1, seq2, qual1, qual2, name1, name2)`.
 `sort_by_illumina_pairs()` compares a 38-byte R1 packed key first, then that full
 tuple. The 64-byte variant is `sort_by(ILLUMINA_250_PAIR_ORDER)`.

@@ -31,7 +31,7 @@ use spillover::{
 };
 
 use crate::{
-    codec::{DryIceCodec, KeyedDryIceCodec, PairCodec, SeqRecordPartsAdapter},
+    codec::{DryIceCodec, KeyedDryIceCodec, OrphanPairCodec, PairCodec, SeqRecordPartsAdapter},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
     record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
@@ -124,7 +124,8 @@ mod sealed {
 
 /// Declares an order's owned input for a sorting configuration.
 ///
-/// Bio supports [`SeqRecord`] and [`ReadPair<SeqRecord>`] as owned inputs.
+/// Bio supports [`SeqRecord`], [`ReadPair<SeqRecord>`], and
+/// [`ReadPair<SeqRecord, Option<SeqRecord>>`] as owned inputs.
 /// Comparison can remain generic
 /// over borrowed record representations using core's [`Compare`] and
 /// [`DeriveKey`] traits. Other owned shapes can use core's builder directly.
@@ -518,6 +519,25 @@ impl<const N: usize> CompatibleWith<DryIceCodec> for PairSequenceOrder<N> {
     type Input = ReadPair<SeqRecord>;
 }
 
+macro_rules! raw_orphan_orders {
+    ($($order:ty),+ $(,)?) => {$(
+        impl CompatibleWith<DryIceCodec> for OrphanTolerant<$order> {
+            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
+        }
+    )+};
+}
+
+raw_orphan_orders!(
+    PairSequenceExactOrder,
+    PairNameOrder,
+    PairQualityOrder,
+    PairLengthsOrder
+);
+
+impl<const N: usize> CompatibleWith<DryIceCodec> for OrphanTolerant<PairSequenceOrder<N>> {
+    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
+}
+
 impl<const N: usize> CompatibleWith<in_memory::InMemory> for PairSequenceOrder<N> {
     type Input = ReadPair<SeqRecord>;
 }
@@ -764,10 +784,27 @@ impl<K, S, Q, N> RunShape<ReadPair<SeqRecord>, KeyedDryIceCodec<K, S, Q, N>, NoD
     }
 }
 
+impl RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, DryIceCodec, NoDedup> for Framing {
+    type Codec = OrphanPairCodec<DryIceCodec>;
+
+    fn frame(codec: DryIceCodec) -> Self::Codec {
+        OrphanPairCodec::new(codec)
+    }
+}
+
+impl<K> RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, KeyedDryIceCodec<K>, NoDedup> for Framing {
+    type Codec = OrphanPairCodec<KeyedDryIceCodec<K>>;
+
+    fn frame(codec: KeyedDryIceCodec<K>) -> Self::Codec {
+        OrphanPairCodec::new(codec)
+    }
+}
+
 /// Builder for configuring a genomics-oriented external sorter.
 ///
 /// Built sorters are Core sorters: owned ingress accepts the order's
-/// [`CompatibleWith::Input`] (`SeqRecord` or `ReadPair<SeqRecord>`), and
+/// [`CompatibleWith::Input`] (`SeqRecord`, `ReadPair<SeqRecord>`, or
+/// `ReadPair<SeqRecord, Option<SeqRecord>>`), and
 /// arena ingress can use [`SeqRecordView`]. Convert other owned inputs explicitly
 /// before pushing; normalize parser records to views for measured keyed arenas.
 /// Final output supports owned iteration or Core's `items().try_for_each(...)`
