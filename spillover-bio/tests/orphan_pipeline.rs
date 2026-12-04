@@ -1,5 +1,9 @@
 //! Exercise mixed singleton and pair sorting through Bio builders.
 
+use spillover_bio::sort::{
+    ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER,
+    ORPHAN_PAIR_NAME_ORDER, ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER,
+};
 use std::{
     cmp::Ordering,
     convert::Infallible,
@@ -17,27 +21,28 @@ use spillover::{
 use spillover_bio::{
     codec::DryIceCodec,
     record::{ReadPair, SeqRecord, SeqRecordParts},
-    sort::{
-        Builder, CompatibleWith, ILLUMINA_250_PAIR_ORDER, ILLUMINA_PAIR_ORDER, PAIR_LENGTHS_ORDER,
-        PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, Reverse,
-        in_memory::{Builder as MemoryBuilder, InMemory},
-    },
+    sort::{Builder, CompatibleWith, Reverse, in_memory::Builder as MemoryBuilder},
 };
 
 #[test]
 fn standalone_tolerant_build_infers_input_without_push() {
-    let _keyed = Builder::new()
-        .sort_by(ILLUMINA_PAIR_ORDER.allow_orphans())
-        .build();
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+    let _keyed = Builder::new().sort_by(order).build();
+    let order = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
     let _unkeyed = Builder::new()
-        .sort_by_unkeyed(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans())
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .build();
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER;
     let _limited = Builder::new()
-        .sort_by(ILLUMINA_PAIR_ORDER.allow_orphans())
+        .codec(DryIceCodec::new())
+        .sort_by(order)
         .max_buffer_items(1)
         .build();
+    let order = Reverse(Reverse(ILLUMINA_ORPHAN_PAIR_ORDER));
     let _reverse = Builder::new()
-        .sort_by(Reverse(Reverse(ILLUMINA_PAIR_ORDER.allow_orphans())))
+        .codec(DryIceCodec::new())
+        .sort_by(order)
         .build();
 }
 
@@ -61,15 +66,12 @@ impl CompatibleWith<DryIceCodec> for PrimaryName {
     type Input = Unit;
 }
 
-impl CompatibleWith<InMemory> for PrimaryName {
-    type Input = Unit;
-}
-
 fn generic_extension<O>(order: O)
 where
     O: CompatibleWith<DryIceCodec, Input = Unit> + Compare<Unit>,
 {
     let _limited = Builder::new()
+        .codec(DryIceCodec::new())
         .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
@@ -79,24 +81,42 @@ fn generic_default_extension<O>(order: O)
 where
     O: CompatibleWith<DryIceCodec, Input = Unit> + Compare<Unit>,
 {
-    let _sorter = Builder::new().sort_by_unkeyed(order).build();
+    let _sorter = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
+        .build();
 }
 
 #[test]
 fn custom_optional_pair_order_builds_through_generic_helper() {
     generic_extension(PrimaryName);
     generic_default_extension(PrimaryName);
-    let _default = Builder::new().sort_by_unkeyed(PrimaryName).build();
+    let order = PrimaryName;
+    let _default = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
+        .build();
+    let order = PrimaryName;
     let _limited = Builder::new()
-        .sort_by_unkeyed(PrimaryName)
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
-    let _reverse = Builder::new().sort_by_unkeyed(Reverse(PrimaryName)).build();
+    let order = Reverse(PrimaryName);
+    let _reverse = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
+        .build();
+    let order = Reverse(Reverse(PrimaryName));
     let _nested = Builder::new()
-        .sort_by_unkeyed(Reverse(Reverse(PrimaryName)))
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
-    let _memory = MemoryBuilder::new().sort_by(PrimaryName).build();
+    let records: Vec<Unit> = Vec::new();
+    let _memory = MemoryBuilder::new()
+        .sort_by(PrimaryName)
+        .build_from(records);
 }
 
 fn read(name: &str, sequence: &str, quality: u8) -> SeqRecord {
@@ -257,89 +277,152 @@ fn verify(input: &[Unit], output: &[Unit], projection: Projection, reverse: bool
     }
 }
 
+macro_rules! check_orphan_merge {
+    ($input:expr, $config:expr, $builder:expr, $projection:expr, $reverse:expr) => {{
+        let mut sorter = $builder
+            .max_buffer_items(1)
+            .merge_config($config.clone())
+            .build();
+        for item in &$input {
+            sorter.push(item.clone())?;
+        }
+        let output: Result<Vec<_>, _> = sorter.finish()?.collect();
+        let output = output?;
+        verify(&$input, &output, $projection, $reverse);
+    }};
+}
+
 #[test]
 fn mixed_units_survive_fan_in_two_intermediate_merges() -> TestResult {
     let input = fixture().ok_or("fixture")?;
     let mut config = MergeConfig::default();
     config.max_fan_in = FanIn::new(2).ok_or("fan in")?;
     let codec = DryIceCodec::new().with_block_records(1);
-    macro_rules! check {
-        ($builder:expr, $projection:expr, $reverse:expr) => {{
-            let mut sorter = $builder
-                .codec(codec)
-                .max_buffer_items(1)
-                .merge_config(config.clone())
-                .build();
-            for item in &input {
-                sorter.push(item.clone())?;
-            }
-            let output: Result<Vec<_>, _> = sorter.finish()?.collect();
-            let output = output?;
-            verify(&input, &output, $projection, $reverse);
-        }};
-    }
-    check!(
-        Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()),
+
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER),
         Projection::Packed(38),
         false
     );
-    check!(
-        Builder::new().sort_by(ILLUMINA_250_PAIR_ORDER.allow_orphans()),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by(ILLUMINA_250_ORPHAN_PAIR_ORDER),
         Projection::Packed(64),
         false
     );
-    check!(
-        Builder::new().sort_by_unkeyed(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans()),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(ORPHAN_PAIR_SEQUENCE_EXACT_ORDER),
         Projection::Exact,
         false
     );
-    check!(
-        Builder::new().sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans()),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(ORPHAN_PAIR_NAME_ORDER),
         Projection::Name,
         false
     );
-    check!(
-        Builder::new().sort_by_unkeyed(PAIR_QUALITY_ORDER.allow_orphans()),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(ORPHAN_PAIR_QUALITY_ORDER),
         Projection::Quality,
         false
     );
-    check!(
-        Builder::new().sort_by_unkeyed(PAIR_LENGTHS_ORDER.allow_orphans()),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(ORPHAN_PAIR_LENGTHS_ORDER),
         Projection::Length,
         false
     );
-    check!(
-        Builder::new().sort_by(Reverse(ILLUMINA_PAIR_ORDER.allow_orphans())),
+    Ok(())
+}
+
+#[test]
+fn reversed_mixed_units_survive_fan_in_two_intermediate_merges() -> TestResult {
+    let input = fixture().ok_or("fixture")?;
+    let mut config = MergeConfig::default();
+    config.max_fan_in = FanIn::new(2).ok_or("fan in")?;
+    let codec = DryIceCodec::new().with_block_records(1);
+
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by(Reverse(ILLUMINA_ORPHAN_PAIR_ORDER)),
         Projection::Packed(38),
         true
     );
-    check!(
-        Builder::new().sort_by(Reverse(ILLUMINA_250_PAIR_ORDER.allow_orphans())),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by(Reverse(ILLUMINA_250_ORPHAN_PAIR_ORDER)),
         Projection::Packed(64),
         true
     );
-    check!(
-        Builder::new().sort_by_unkeyed(Reverse(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans())),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(Reverse(ORPHAN_PAIR_SEQUENCE_EXACT_ORDER)),
         Projection::Exact,
         true
     );
-    check!(
-        Builder::new().sort_by_unkeyed(Reverse(PAIR_NAME_ORDER.allow_orphans())),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(Reverse(ORPHAN_PAIR_NAME_ORDER)),
         Projection::Name,
         true
     );
-    check!(
-        Builder::new().sort_by_unkeyed(Reverse(PAIR_QUALITY_ORDER.allow_orphans())),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(Reverse(ORPHAN_PAIR_QUALITY_ORDER)),
         Projection::Quality,
         true
     );
-    check!(
-        Builder::new().sort_by_unkeyed(Reverse(PAIR_LENGTHS_ORDER.allow_orphans())),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(Reverse(ORPHAN_PAIR_LENGTHS_ORDER)),
         Projection::Length,
         true
     );
-    check!(
-        Builder::new().sort_by(Reverse(Reverse(ILLUMINA_PAIR_ORDER.allow_orphans()))),
+    check_orphan_merge!(
+        input,
+        config,
+        Builder::new()
+            .codec(codec)
+            .sort_by(Reverse(Reverse(ILLUMINA_ORPHAN_PAIR_ORDER))),
         Projection::Packed(38),
         false
     );
@@ -349,9 +432,10 @@ fn mixed_units_survive_fan_in_two_intermediate_merges() -> TestResult {
 #[test]
 fn memory_borrowed_slice_and_external_paths_preserve_mixed_units() -> TestResult {
     let input = fixture().ok_or("fixture")?;
-    let order = PAIR_SEQUENCE_EXACT_ORDER.allow_orphans();
+    let order = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
     let mut memory = MemoryBuilder::new().sort_by(order).build();
     let mut external = Builder::new()
+        .codec(DryIceCodec::new())
         .sort_by_unkeyed(order)
         .max_buffer_items(100)
         .build();
@@ -420,19 +504,23 @@ fn cardinalities_owned_and_borrowed_outputs_match() -> TestResult {
             .collect(),
         all.clone(),
     ] {
-        let mut memory = MemoryBuilder::new()
-            .sort_by(PAIR_NAME_ORDER.allow_orphans())
-            .build();
+        let mut memory = MemoryBuilder::new().sort_by(ORPHAN_PAIR_NAME_ORDER).build();
+        let order = ORPHAN_PAIR_NAME_ORDER;
         let mut owned = Builder::new()
-            .sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans())
+            .codec(DryIceCodec::new())
+            .sort_by_unkeyed(order)
             .max_buffer_items(1)
             .build();
+        let order = ORPHAN_PAIR_NAME_ORDER;
         let mut borrowed = Builder::new()
-            .sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans())
+            .codec(DryIceCodec::new())
+            .sort_by_unkeyed(order)
             .max_buffer_items(1)
             .build();
+        let order = ORPHAN_PAIR_NAME_ORDER;
         let mut mixed = Builder::new()
-            .sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans())
+            .codec(DryIceCodec::new())
+            .sort_by_unkeyed(order)
             .max_buffer_items(1)
             .build();
         for item in &input {
@@ -471,9 +559,17 @@ fn cardinalities_owned_and_borrowed_outputs_match() -> TestResult {
 #[test]
 fn keyed_borrowed_and_mixed_traversal_preserve_units() -> TestResult {
     let input = fixture().ok_or("fixture")?;
-    let order = ILLUMINA_PAIR_ORDER.allow_orphans();
-    let mut borrowed = Builder::new().sort_by(order).max_buffer_items(1).build();
-    let mut mixed = Builder::new().sort_by(order).max_buffer_items(1).build();
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+    let mut borrowed = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by(order)
+        .max_buffer_items(1)
+        .build();
+    let mut mixed = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by(order)
+        .max_buffer_items(1)
+        .build();
     for unit in &input {
         borrowed.push(unit.clone())?;
         mixed.push(unit.clone())?;
@@ -532,8 +628,10 @@ fn write_unit_names(unit: &Unit, sink: &mut FailingSink, callbacks: &mut usize) 
 fn borrowed_sink_failure_during_second_mate_stops_callbacks() -> TestResult {
     let pair = make_unit("a", "A", b'!', Some(("second", "C", b'!'))).ok_or("pair")?;
     let next = make_unit("z", "G", b'!', None).ok_or("single")?;
+    let order = ORPHAN_PAIR_NAME_ORDER;
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(PAIR_NAME_ORDER.allow_orphans())
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
     sorter.push(pair)?;
@@ -555,12 +653,14 @@ fn borrowed_sink_failure_during_second_mate_stops_callbacks() -> TestResult {
 fn keyed_and_memory_sink_failure_during_second_mate_stops_callbacks() -> TestResult {
     let pair = make_unit("a", "A", b'!', Some(("second", "C", b'!'))).ok_or("pair")?;
     let next = make_unit("z", "G", b'!', None).ok_or("single")?;
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER;
     let mut keyed = Builder::new()
-        .sort_by(ILLUMINA_PAIR_ORDER.allow_orphans())
+        .codec(DryIceCodec::new())
+        .sort_by(order)
         .max_buffer_items(1)
         .build();
     let mut memory = MemoryBuilder::new()
-        .sort_by(ILLUMINA_PAIR_ORDER.allow_orphans())
+        .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
         .build();
     for item in [pair, next] {
         keyed.push(item.clone())?;
@@ -634,8 +734,16 @@ fn optional_payloads_obey_existing_measured_admission_policy() {
             }
         }};
     }
-    check!(Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()));
-    check!(Builder::new().sort_by_unkeyed(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans()));
+    check!({
+        let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+        Builder::new().codec(DryIceCodec::new()).sort_by(order)
+    });
+    check!({
+        let order = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
+        Builder::new()
+            .codec(DryIceCodec::new())
+            .sort_by_unkeyed(order)
+    });
 }
 
 #[test]
@@ -658,8 +766,16 @@ fn oversized_optional_units_round_trip_under_measured_budget() -> TestResult {
                 assert_eq!(output?, vec![item.clone()]);
             }};
         }
-        check!(Builder::new().sort_by(ILLUMINA_PAIR_ORDER.allow_orphans()));
-        check!(Builder::new().sort_by_unkeyed(PAIR_SEQUENCE_EXACT_ORDER.allow_orphans()));
+        check!({
+            let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+            Builder::new().codec(DryIceCodec::new()).sort_by(order)
+        });
+        check!({
+            let order = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
+            Builder::new()
+                .codec(DryIceCodec::new())
+                .sort_by_unkeyed(order)
+        });
     }
     Ok(())
 }

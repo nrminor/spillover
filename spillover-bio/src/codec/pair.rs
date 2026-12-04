@@ -332,6 +332,27 @@ impl<
     }
 }
 
+impl<S, Q, N> PairCodec<super::DryIceCodec<S, Q, N>> {
+    #[cfg(feature = "experimental-builder")]
+    pub(crate) fn with_record_key<K: dryice::RecordKey>(
+        self,
+    ) -> PairCodec<KeyedDryIceCodec<K, S, Q, N>> {
+        let keyed_codec = self.0.with_record_key();
+        PairCodec::new(keyed_codec)
+    }
+
+    /// Preserve pair framing while selecting the order's stored-key type.
+    #[must_use]
+    pub fn with_key_for<O>(self, _: &O) -> PairCodec<super::KeyedDryIceCodec<O::StoredKey, S, Q, N>>
+    where
+        O: spillover::key::KeyedOrder,
+        O::StoredKey: dryice::RecordKey,
+    {
+        let keyed_codec = self.0.with_record_key();
+        PairCodec::new(keyed_codec)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

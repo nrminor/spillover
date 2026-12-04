@@ -54,10 +54,10 @@ impl<R> ReadPair<R, Option<R>> {
     /// Parsing and mate association remain the application's responsibility.
     ///
     /// ```
-    /// use spillover_bio::{InMemoryBuilder, ReadPair, SeqRecord, sort::ILLUMINA_PAIR_ORDER};
+    /// use spillover_bio::{InMemoryBuilder, ReadPair, SeqRecord, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
     /// let first = SeqRecord::new("r1", "AC", "!!");
     /// let unit = ReadPair::from_optional_mates(Some(first), None).unwrap();
-    /// let order = ILLUMINA_PAIR_ORDER.allow_orphans();
+    /// let order = ILLUMINA_ORPHAN_PAIR_ORDER;
     /// let mut sorter = InMemoryBuilder::new().sort_by(order).build();
     /// sorter.push(unit).unwrap();
     /// let reads: Vec<_> = sorter.finish().collect::<Result<_, _>>().unwrap();

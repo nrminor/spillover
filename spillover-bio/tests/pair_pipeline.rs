@@ -117,6 +117,8 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
     let mut merge_config = MergeConfig::default();
     merge_config.max_fan_in = FanIn::new(2).expect("fan-in must be at least two");
 
+    let codec = DryIceCodec::new();
+
     macro_rules! check_order {
         ($builder:expr, $order:expr) => {{
             let mut sorter = $builder
@@ -135,7 +137,7 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
 
     check_order!(Builder::new().sort_by_illumina_pairs(), ILLUMINA_PAIR_ORDER);
     check_order!(
-        Builder::new().sort_by(ILLUMINA_250_PAIR_ORDER),
+        Builder::new().codec(codec).sort_by(ILLUMINA_250_PAIR_ORDER),
         ILLUMINA_250_PAIR_ORDER
     );
     check_order!(
@@ -144,21 +146,28 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
     );
     check_order!(Builder::new().sort_by_pair_name(), PAIR_NAME_ORDER);
     check_order!(
-        Builder::new().sort_by_unkeyed(PAIR_QUALITY_ORDER),
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(PAIR_QUALITY_ORDER),
         PAIR_QUALITY_ORDER
     );
     check_order!(
-        Builder::new().sort_by_unkeyed(PAIR_LENGTHS_ORDER),
+        Builder::new()
+            .codec(codec)
+            .sort_by_unkeyed(PAIR_LENGTHS_ORDER),
         PAIR_LENGTHS_ORDER
     );
     check_order!(
-        Builder::new().sort_by_unkeyed(PairTotalLength),
+        Builder::new().codec(codec).sort_by_unkeyed(PairTotalLength),
         PairTotalLength
     );
     let reversed = Reverse(ILLUMINA_PAIR_ORDER);
-    check_order!(Builder::new().sort_by(reversed), reversed);
+    check_order!(Builder::new().codec(codec).sort_by(reversed), reversed);
     let reversed_twice = Reverse(Reverse(ILLUMINA_PAIR_ORDER));
-    check_order!(Builder::new().sort_by(reversed_twice), reversed_twice);
+    check_order!(
+        Builder::new().codec(codec).sort_by(reversed_twice),
+        reversed_twice
+    );
     Ok(())
 }
 
@@ -167,8 +176,8 @@ fn odd_physical_blocks_and_mixed_output_keep_whole_pairs() -> TestResult {
     let input = input_pairs();
     let codec = DryIceCodec::new().with_block_records(3);
     let mut sorter = Builder::new()
-        .sort_by_illumina_pairs()
         .codec(codec)
+        .sort_by_illumina_pairs()
         .max_buffer_items(2)
         .build();
     for pair in &input {
@@ -326,6 +335,7 @@ where
     O: CompatibleWith<DryIceCodec, Input = ReadPair<SeqRecord>> + Compare<ReadPair<SeqRecord>>,
 {
     let _sorter = Builder::new()
+        .codec(DryIceCodec::new())
         .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
@@ -337,21 +347,35 @@ fn standalone_build_infers_input_without_push_or_output_annotations() {
     let _single_unkeyed = Builder::new().sort_by_sequence_exact().build();
     let _pair_keyed = Builder::new().sort_by_illumina_pairs().build();
     let _pair_unkeyed = Builder::new().sort_by_pair_sequence_exact().build();
-    let _custom_pair = Builder::new().sort_by_unkeyed(PairTotalLength).build();
-    let _reverse_pair = Builder::new().sort_by(Reverse(ILLUMINA_PAIR_ORDER)).build();
+    let order = PairTotalLength;
+    let _custom_pair = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
+        .build();
+    let order = Reverse(ILLUMINA_PAIR_ORDER);
+    let _reverse_pair = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by(order)
+        .build();
+    let order = Reverse(PairTotalLength);
     let _reverse_custom = Builder::new()
-        .sort_by_unkeyed(Reverse(PairTotalLength))
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .build();
+    let order = Reverse(Reverse(PairTotalLength));
     let _nested_reverse = Builder::new()
-        .sort_by_unkeyed(Reverse(Reverse(PairTotalLength)))
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .build();
+    let order = ExactEncodedLength;
     let _explicit_only = Builder::new()
-        .sort_by_unkeyed(ExactEncodedLength)
         .codec(DryIceCodec::new().two_bit_exact())
+        .sort_by_unkeyed(order)
         .build();
+    let order = Reverse(ExactEncodedLength);
     let _reverse_explicit_only = Builder::new()
-        .sort_by_unkeyed(Reverse(ExactEncodedLength))
         .codec(DryIceCodec::new().two_bit_exact())
+        .sort_by_unkeyed(order)
         .build();
     build_generic_pair_order(PairTotalLength);
     build_generic_pair_order(Reverse(PairTotalLength));

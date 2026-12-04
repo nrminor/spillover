@@ -8,6 +8,10 @@
 //! Use [`Builder`] for disk-spilling sorting and [`InMemoryBuilder`] when
 //! the input fits in memory. Extension protocols remain in their modules.
 
+/// Opt-in builders exploring a simpler codec-owned construction model.
+#[cfg(feature = "experimental-builder")]
+pub mod experimental;
+
 pub mod codec;
 pub mod key;
 pub mod radix;

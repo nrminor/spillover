@@ -72,6 +72,9 @@
 !/spillover-bio/proptest-regressions
 !/spillover-bio/proptest-regressions/sort_pipeline.txt
 !/spillover-bio/src
+!/spillover-bio/src/experimental.rs
+!/spillover-bio/src/experimental
+!/spillover-bio/src/experimental/in_memory.rs
 !/spillover-bio/src/lib.rs
 !/spillover-bio/src/error.rs
 !/spillover-bio/src/record.rs
@@ -99,6 +102,7 @@
 !/spillover-bio/tests/orphan_codec.rs
 !/spillover-bio/tests/orphan_pipeline.rs
 !/spillover-bio/tests/pair_pipeline.rs
+!/spillover-bio/tests/explicit_codecs.rs
 !/spillover-bio/tests/in_memory.rs
 !/spillover-bio/tests/in_memory_lifecycle.rs
 !/spillover-bio/examples

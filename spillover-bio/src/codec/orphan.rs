@@ -242,6 +242,12 @@ impl<T> Position<T> {
 type Unit = ReadPair<SeqRecord, Option<SeqRecord>>;
 
 impl OrphanPairCodec<DryIceCodec> {
+    #[cfg(feature = "experimental-builder")]
+    pub(crate) fn with_record_key<K: RecordKey>(self) -> OrphanPairCodec<KeyedDryIceCodec<K>> {
+        let keyed_codec = self.0.with_record_key();
+        OrphanPairCodec::new(keyed_codec)
+    }
+
     fn physical_codec(self) -> KeyedDryIceCodec<FrameTag> {
         self.0.with_record_key()
     }
@@ -553,6 +559,19 @@ impl<R: SeqRecordParts, K: RecordKey + Clone> EncodeKeyedRun<ReadPair<R, Option<
         let inner =
             <KeyedDryIceCodec<FrameKey<K>> as EncodeKeyedRun<R>>::keyed_writer(&codec, dest);
         OrphanKeyedWriter { inner }
+    }
+}
+
+impl OrphanPairCodec<super::DryIceCodec> {
+    /// Preserve orphan framing while selecting the order's stored-key type.
+    #[must_use]
+    pub fn with_key_for<O>(self, _: &O) -> OrphanPairCodec<super::KeyedDryIceCodec<O::StoredKey>>
+    where
+        O: spillover::key::KeyedOrder,
+        O::StoredKey: dryice::RecordKey,
+    {
+        let keyed_codec = self.0.with_record_key();
+        OrphanPairCodec::new(keyed_codec)
     }
 }
 

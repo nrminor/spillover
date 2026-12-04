@@ -1,5 +1,9 @@
 //! Check paired-read ordering and record behavior.
 
+use spillover_bio::sort::{
+    ILLUMINA_ORPHAN_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER, ORPHAN_PAIR_NAME_ORDER,
+    ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER, OrphanPairSequenceOrder,
+};
 use std::{cmp::Ordering, mem::size_of};
 
 use get_size2::GetSize;
@@ -44,7 +48,7 @@ fn optional_views(
 fn tolerant_exact_order_uses_field_major_priority() {
     let baseline = [b"M".as_slice(); 6];
     let left = optional_views(baseline).expect("leading read");
-    let order = PAIR_SEQUENCE_EXACT_ORDER.allow_orphans();
+    let order = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
     for position in 0..6 {
         let mut fields = baseline;
         fields[position] = b"N";
@@ -86,21 +90,15 @@ fn tolerant_matewise_orders_project_only_their_selected_fields() {
     let other_lengths =
         optional_views([b"TTT", b"G", b"aaa", b"z", b"z", b"a"]).expect("leading read");
     assert_eq!(
-        PAIR_NAME_ORDER
-            .allow_orphans()
-            .compare(&baseline, &other_names),
+        ORPHAN_PAIR_NAME_ORDER.compare(&baseline, &other_names),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_QUALITY_ORDER
-            .allow_orphans()
-            .compare(&baseline, &other_qualities),
+        ORPHAN_PAIR_QUALITY_ORDER.compare(&baseline, &other_qualities),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_LENGTHS_ORDER
-            .allow_orphans()
-            .compare(&baseline, &other_lengths),
+        ORPHAN_PAIR_LENGTHS_ORDER.compare(&baseline, &other_lengths),
         Ordering::Less
     );
     let second_names =
@@ -110,21 +108,15 @@ fn tolerant_matewise_orders_project_only_their_selected_fields() {
     let second_lengths =
         optional_views([b"TT", b"GGGG", b"zz", b"aaaa", b"z", b"a"]).expect("leading read");
     assert_eq!(
-        PAIR_NAME_ORDER
-            .allow_orphans()
-            .compare(&baseline, &second_names),
+        ORPHAN_PAIR_NAME_ORDER.compare(&baseline, &second_names),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_QUALITY_ORDER
-            .allow_orphans()
-            .compare(&baseline, &second_qualities),
+        ORPHAN_PAIR_QUALITY_ORDER.compare(&baseline, &second_qualities),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_LENGTHS_ORDER
-            .allow_orphans()
-            .compare(&baseline, &second_lengths),
+        ORPHAN_PAIR_LENGTHS_ORDER.compare(&baseline, &second_lengths),
         Ordering::Less
     );
     let same_names =
@@ -134,21 +126,15 @@ fn tolerant_matewise_orders_project_only_their_selected_fields() {
     let same_lengths =
         optional_views([b"TT", b"GGG", b"zz", b"aaa", b"z", b"a"]).expect("leading read");
     assert_eq!(
-        PAIR_NAME_ORDER
-            .allow_orphans()
-            .compare(&baseline, &same_names),
+        ORPHAN_PAIR_NAME_ORDER.compare(&baseline, &same_names),
         Ordering::Equal
     );
     assert_eq!(
-        PAIR_QUALITY_ORDER
-            .allow_orphans()
-            .compare(&baseline, &same_qualities),
+        ORPHAN_PAIR_QUALITY_ORDER.compare(&baseline, &same_qualities),
         Ordering::Equal
     );
     assert_eq!(
-        PAIR_LENGTHS_ORDER
-            .allow_orphans()
-            .compare(&baseline, &same_lengths),
+        ORPHAN_PAIR_LENGTHS_ORDER.compare(&baseline, &same_lengths),
         Ordering::Equal
     );
 }
@@ -192,11 +178,11 @@ fn tolerant_sequence_order_refines_collisions_and_interleaves_units() {
     let cytosine_pair = make("A", Some("C"));
     let guanine_pair = make("A", Some("G"));
     let single_c = make("C", None);
-    let exact = PAIR_SEQUENCE_EXACT_ORDER.allow_orphans();
+    let exact = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
     assert_eq!(exact.compare(&single_a, &cytosine_pair), Ordering::Less);
     assert_eq!(exact.compare(&cytosine_pair, &guanine_pair), Ordering::Less);
     assert_eq!(exact.compare(&guanine_pair, &single_c), Ordering::Less);
-    let packed = PairSequenceOrder::<1>.allow_orphans();
+    let packed = OrphanPairSequenceOrder::<1>;
     let lower = make("a", None);
     let ambiguous = make("N", None);
     for other in [&lower, &ambiguous] {
@@ -215,7 +201,7 @@ fn tolerant_packed_key_uses_leading_sequence_and_refines_collisions() {
         let second = mate.map(|value| SeqRecord::new("second", value, "#".repeat(value.len())));
         ReadPair::from_optional_mates(Some(first), second).expect("leading read")
     };
-    let order = PairSequenceOrder::<1>.allow_orphans();
+    let order = OrphanPairSequenceOrder::<1>;
     let reverse = Reverse(order);
     let single = make("C", None);
     let pair = make("C", Some("TTTT"));
@@ -278,25 +264,23 @@ fn absent_second_is_distinct_from_present_empty_second() {
     let single = ReadPair::from_optional_mates(Some(first), None).expect("single");
     let pair = ReadPair::from_optional_mates(Some(first), Some(empty)).expect("pair");
     assert_eq!(
-        PAIR_SEQUENCE_EXACT_ORDER
-            .allow_orphans()
-            .compare(&single, &pair),
+        ORPHAN_PAIR_SEQUENCE_EXACT_ORDER.compare(&single, &pair),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_NAME_ORDER.allow_orphans().compare(&single, &pair),
+        ORPHAN_PAIR_NAME_ORDER.compare(&single, &pair),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_QUALITY_ORDER.allow_orphans().compare(&single, &pair),
+        ORPHAN_PAIR_QUALITY_ORDER.compare(&single, &pair),
         Ordering::Less
     );
     assert_eq!(
-        PAIR_LENGTHS_ORDER.allow_orphans().compare(&single, &pair),
+        ORPHAN_PAIR_LENGTHS_ORDER.compare(&single, &pair),
         Ordering::Less
     );
     assert_eq!(
-        ILLUMINA_PAIR_ORDER.allow_orphans().compare(&single, &pair),
+        ILLUMINA_ORPHAN_PAIR_ORDER.compare(&single, &pair),
         Ordering::Less
     );
 }
@@ -310,20 +294,18 @@ fn tolerant_pair_orders_preserve_complete_pair_order() {
     let left_optional = ReadPair::from_optional_mates(Some(a), Some(b)).expect("pair");
     let right_optional = ReadPair::from_optional_mates(Some(c), Some(d)).expect("pair");
     macro_rules! check {
-        ($order:expr) => {
+        ($order:expr, $orphan:expr) => {
             assert_eq!(
                 $order.compare(&left, &right),
-                $order
-                    .allow_orphans()
-                    .compare(&left_optional, &right_optional)
+                $orphan.compare(&left_optional, &right_optional)
             );
         };
     }
-    check!(PAIR_SEQUENCE_EXACT_ORDER);
-    check!(PAIR_NAME_ORDER);
-    check!(PAIR_QUALITY_ORDER);
-    check!(PAIR_LENGTHS_ORDER);
-    check!(ILLUMINA_PAIR_ORDER);
+    check!(PAIR_SEQUENCE_EXACT_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER);
+    check!(PAIR_NAME_ORDER, ORPHAN_PAIR_NAME_ORDER);
+    check!(PAIR_QUALITY_ORDER, ORPHAN_PAIR_QUALITY_ORDER);
+    check!(PAIR_LENGTHS_ORDER, ORPHAN_PAIR_LENGTHS_ORDER);
+    check!(ILLUMINA_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER);
 }
 
 #[test]
@@ -546,12 +528,12 @@ proptest! {
             let second = has_second.then(|| SeqRecord::new(name2, seq2, second_quality));
             ReadPair::from_optional_mates(Some(first), second).expect("leading read")
         });
-        let exact = PAIR_SEQUENCE_EXACT_ORDER.allow_orphans();
-        let packed = ILLUMINA_PAIR_ORDER.allow_orphans();
+        let exact = ORPHAN_PAIR_SEQUENCE_EXACT_ORDER;
+        let packed = ILLUMINA_ORPHAN_PAIR_ORDER;
         optional_order_laws(&exact, &records);
-        optional_order_laws(&PAIR_NAME_ORDER.allow_orphans(), &records);
-        optional_order_laws(&PAIR_QUALITY_ORDER.allow_orphans(), &records);
-        optional_order_laws(&PAIR_LENGTHS_ORDER.allow_orphans(), &records);
+        optional_order_laws(&ORPHAN_PAIR_NAME_ORDER, &records);
+        optional_order_laws(&ORPHAN_PAIR_QUALITY_ORDER, &records);
+        optional_order_laws(&ORPHAN_PAIR_LENGTHS_ORDER, &records);
         optional_order_laws(&packed, &records);
         optional_order_laws(&Reverse(packed), &records);
         for left in &records {

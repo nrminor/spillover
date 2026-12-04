@@ -31,7 +31,7 @@ use spillover::{
 };
 
 use crate::{
-    codec::{DryIceCodec, KeyedDryIceCodec, OrphanPairCodec, PairCodec, SeqRecordPartsAdapter},
+    codec::{DryIceCodec, KeyedDryIceCodec, PairCodec, SeqRecordPartsAdapter},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
     record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
@@ -40,9 +40,13 @@ use crate::{
 pub mod in_memory;
 mod pair;
 pub use pair::{
-    ILLUMINA_250_PAIR_ORDER, ILLUMINA_PAIR_ORDER, OrphanTolerant, PAIR_LENGTHS_ORDER,
-    PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder,
-    PairNameOrder, PairQualityOrder, PairSequenceExactOrder, PairSequenceOrder,
+    ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_250_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER,
+    ILLUMINA_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER, ORPHAN_PAIR_NAME_ORDER,
+    ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER, OrphanPairLengthsOrder,
+    OrphanPairNameOrder, OrphanPairQualityOrder, OrphanPairSequenceExactOrder,
+    OrphanPairSequenceOrder, PAIR_LENGTHS_ORDER, PAIR_NAME_ORDER, PAIR_QUALITY_ORDER,
+    PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder, PairNameOrder, PairQualityOrder,
+    PairSequenceExactOrder, PairSequenceOrder,
 };
 use sealed::{Framing, RunShape};
 
@@ -124,8 +128,7 @@ mod sealed {
 
 /// Declares an order's owned input for a sorting configuration.
 ///
-/// Bio supports [`SeqRecord`], [`ReadPair<SeqRecord>`], and
-/// [`ReadPair<SeqRecord, Option<SeqRecord>>`] as owned inputs.
+/// Bio supports [`SeqRecord`], [`ReadPair<SeqRecord>`], and optional-mate pairs as owned inputs.
 /// Comparison can remain generic
 /// over borrowed record representations using core's [`Compare`] and
 /// [`DeriveKey`] traits. Other owned shapes can use core's builder directly.
@@ -235,25 +238,6 @@ mod sealed {
 pub trait CompatibleWith<C> {
     /// Canonical owned item for this configuration.
     type Input;
-}
-
-macro_rules! orphan_memory_compatibility {
-    ($($order:ty),+ $(,)?) => {$ (
-        impl CompatibleWith<in_memory::InMemory> for OrphanTolerant<$order> {
-            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-        }
-    )+};
-}
-
-orphan_memory_compatibility!(
-    PairSequenceExactOrder,
-    PairNameOrder,
-    PairQualityOrder,
-    PairLengthsOrder
-);
-
-impl<const N: usize> CompatibleWith<in_memory::InMemory> for OrphanTolerant<PairSequenceOrder<N>> {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
 }
 
 // ── Keyed sort orders ────────────────────────────────────
@@ -519,25 +503,6 @@ impl<const N: usize> CompatibleWith<DryIceCodec> for PairSequenceOrder<N> {
     type Input = ReadPair<SeqRecord>;
 }
 
-macro_rules! raw_orphan_orders {
-    ($($order:ty),+ $(,)?) => {$(
-        impl CompatibleWith<DryIceCodec> for OrphanTolerant<$order> {
-            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-        }
-    )+};
-}
-
-raw_orphan_orders!(
-    PairSequenceExactOrder,
-    PairNameOrder,
-    PairQualityOrder,
-    PairLengthsOrder
-);
-
-impl<const N: usize> CompatibleWith<DryIceCodec> for OrphanTolerant<PairSequenceOrder<N>> {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-}
-
 impl<const N: usize> CompatibleWith<in_memory::InMemory> for PairSequenceOrder<N> {
     type Input = ReadPair<SeqRecord>;
 }
@@ -560,6 +525,24 @@ memory_single_orders!(
 
 impl<const N: usize> CompatibleWith<in_memory::InMemory> for SequenceOrder<N> {
     type Input = SeqRecord;
+}
+macro_rules! memory_orphan_orders {
+    ($($order:ty),+ $(,)?) => {$(
+        impl CompatibleWith<in_memory::InMemory> for $order {
+            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
+        }
+    )+};
+}
+
+memory_orphan_orders!(
+    OrphanPairSequenceExactOrder,
+    OrphanPairNameOrder,
+    OrphanPairQualityOrder,
+    OrphanPairLengthsOrder
+);
+
+impl<const N: usize> CompatibleWith<in_memory::InMemory> for OrphanPairSequenceOrder<N> {
+    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
 }
 
 // ── Convenience aliases ──────────────────────────────────
@@ -783,28 +766,25 @@ impl<K, S, Q, N> RunShape<ReadPair<SeqRecord>, KeyedDryIceCodec<K, S, Q, N>, NoD
         PairCodec::new(codec)
     }
 }
-
-impl RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, DryIceCodec, NoDedup> for Framing {
-    type Codec = OrphanPairCodec<DryIceCodec>;
-
-    fn frame(codec: DryIceCodec) -> Self::Codec {
-        OrphanPairCodec::new(codec)
-    }
-}
-
-impl<K> RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, KeyedDryIceCodec<K>, NoDedup> for Framing {
-    type Codec = OrphanPairCodec<KeyedDryIceCodec<K>>;
-
-    fn frame(codec: KeyedDryIceCodec<K>) -> Self::Codec {
-        OrphanPairCodec::new(codec)
-    }
-}
-
 /// Builder for configuring a genomics-oriented external sorter.
 ///
+/// Optional-mate pairs reject single-record deduplication:
+///
+/// ```compile_fail
+/// use spillover_bio::{Builder, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
+/// let _ = Builder::new().sort_by(ILLUMINA_ORPHAN_PAIR_ORDER).dedup_by_name().build();
+/// ```
+///
+/// Optional-mate pairs cannot use single-record arena storage:
+///
+/// ```compile_fail
+/// use spillover_bio::{Builder, SeqRecordArena, sort::ORPHAN_PAIR_NAME_ORDER};
+/// let mut arena = SeqRecordArena::new();
+/// let _ = Builder::new().sort_by_unkeyed(ORPHAN_PAIR_NAME_ORDER).arena(&mut arena).build();
+/// ```
+///
 /// Built sorters are Core sorters: owned ingress accepts the order's
-/// [`CompatibleWith::Input`] (`SeqRecord`, `ReadPair<SeqRecord>`, or
-/// `ReadPair<SeqRecord, Option<SeqRecord>>`), and
+/// [`CompatibleWith::Input`] (`SeqRecord`, a pair, or an optional-mate pair), and
 /// arena ingress can use [`SeqRecordView`]. Convert other owned inputs explicitly
 /// before pushing; normalize parser records to views for measured keyed arenas.
 /// Final output supports owned iteration or Core's `items().try_for_each(...)`

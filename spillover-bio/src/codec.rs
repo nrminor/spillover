@@ -564,6 +564,32 @@ impl<
     }
 }
 
+impl<S, Q, N> DryIceCodec<S, Q, N> {
+    /// Select strict-pair framing for this encoding.
+    #[must_use]
+    pub const fn pairs(self) -> PairCodec<Self> {
+        PairCodec::new(self)
+    }
+
+    /// Select the stored-key type from an order.
+    #[must_use]
+    pub fn with_key_for<O>(self, _: &O) -> KeyedDryIceCodec<O::StoredKey, S, Q, N>
+    where
+        O: spillover::key::KeyedOrder,
+        O::StoredKey: RecordKey,
+    {
+        self.with_record_key()
+    }
+}
+
+impl DryIceCodec {
+    /// Select raw orphan-pair framing.
+    #[must_use]
+    pub const fn orphan_pairs(self) -> OrphanPairCodec<Self> {
+        OrphanPairCodec::new(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;

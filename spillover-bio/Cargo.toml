@@ -8,6 +8,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+experimental-builder = []
 rayon = ["spillover/rayon"]
 
 [dependencies]
@@ -23,3 +24,7 @@ workspace = true
 [dev-dependencies]
 proptest = { workspace = true }
 thiserror = { workspace = true }
+
+[[test]]
+name = "explicit_codecs"
+required-features = ["experimental-builder"]

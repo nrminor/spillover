@@ -2,12 +2,13 @@
 //!
 //! Run with `cargo run -p spillover-bio --example 08_sort_read_pairs`.
 
+use spillover_bio::sort::ILLUMINA_ORPHAN_PAIR_ORDER;
 use std::{cmp::Ordering, error::Error};
 
 use spillover::compare::Compare;
 use spillover_bio::{
     Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordParts,
-    sort::{CompatibleWith, ILLUMINA_PAIR_ORDER, in_memory::InMemory},
+    sort::{CompatibleWith, in_memory::InMemory},
 };
 
 struct LeadingName;
@@ -64,11 +65,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         (None, Some(SeqRecord::new("a/2", "A", "!"))),
         (None, None),
     ];
-    let order = ILLUMINA_PAIR_ORDER.allow_orphans();
-    let mut mixed = Builder::new().sort_by(order).max_buffer_items(1).build();
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+    let mut mixed = Builder::new()
+        .codec(DryIceCodec::new())
+        .sort_by(order)
+        .max_buffer_items(1)
+        .build();
     let mut custom = InMemoryBuilder::new().sort_by(LeadingName).build();
+    let order = LeadingName;
     let mut custom_disk = Builder::new()
-        .sort_by_unkeyed(LeadingName)
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
     for (r1, r2) in associated {
