@@ -8,12 +8,14 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+experimental-builder = []
 rayon = ["spillover/rayon"]
 
 [dependencies]
 bitnuc = "0.4.1"
 dryice-bio = "0.1.2"
 get-size2 = { version = "0.7.4", features = ["derive"] }
+sha2-const = "=0.1.3"
 spillover = { version = "1.0.0", path = "../spillover" }
 
 [lints]
@@ -22,3 +24,7 @@ workspace = true
 [dev-dependencies]
 proptest = { workspace = true }
 thiserror = { workspace = true }
+
+[[test]]
+name = "explicit_codecs"
+required-features = ["experimental-builder"]

@@ -23,10 +23,12 @@ impl CompatibleWith<DryIceCodec> for DownstreamNameOrder {
 fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage() {
     // Count-only builds must not require memory accounting from ComparisonSort,
     // even when replacing an explicitly configured measured limit.
+    let order = DownstreamNameOrder {
+        descending: Box::new(true),
+    };
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(DownstreamNameOrder {
-            descending: Box::new(true),
-        })
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .chunk_sort(ComparisonSort)
         .measured_budget(1)
         .max_buffer_items(2)
@@ -45,14 +47,16 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
     assert_eq!(names, [b"e", b"d", b"c", b"b", b"a"]);
 
     let mut arena = SeqRecordArena::new();
+    let order = DownstreamNameOrder {
+        descending: Box::new(false),
+    };
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(DownstreamNameOrder {
-            descending: Box::new(false),
-        })
+        .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .chunk_sort(ComparisonSort)
-        .arena(&mut arena)
         .measured_budget(1)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
     for name in [b"b", b"a", b"c", b"d", b"e"] {
         let record = SeqRecordView::new(name, b"A", b"!");
@@ -74,6 +78,7 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
 fn downstream_chunk_sorter_obeys_keyed_full_record_tiebreaks_across_spills() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
+        .codec(DryIceCodec::new())
         .chunk_sort(ComparisonSort)
         .measured_budget(1)
         .max_buffer_items(2)
@@ -119,9 +124,10 @@ fn owned_unkeyed_budget_includes_spill_writer() {
     let mut merge_config = MergeConfig::default();
     merge_config.temp_dir = Some(manifest);
     merge_config.write_buffer_bytes = writer_bytes;
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .chunk_sort(Sequential)
         .merge_config(merge_config)
         .measured_budget(budget)
@@ -153,11 +159,12 @@ fn last_limit_call_controls_spill_mode_and_value() {
     let mut arena = SeqRecordArena::new();
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .arena(&mut arena)
+        .codec(DryIceCodec::new())
         .merge_config(merge_config.clone())
         .max_buffer_items(1)
         .measured_budget(1)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
     let record = SeqRecordView::new(b"r", b"A", b"!");
     sorter.push(&record).expect("final count limit admits one");
@@ -173,11 +180,12 @@ fn last_limit_call_controls_spill_mode_and_value() {
 
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .arena(&mut arena)
+        .codec(DryIceCodec::new())
         .merge_config(merge_config)
         .measured_budget(usize::MAX)
         .max_buffer_items(100)
         .measured_budget(1)
+        .arena(&mut arena)
         .build();
     let result = sorter.push(&record);
     assert!(
@@ -253,9 +261,10 @@ fn owned_keyed_sorter_accepts_explicitly_owned_record_views() {
 
 #[test]
 fn owned_unkeyed_sorter_accepts_explicitly_owned_record_views() {
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
 
@@ -321,10 +330,11 @@ fn sort_with_disk_spilling() {
 
 #[test]
 fn owned_keyed_spills_follow_complete_sequence_order() {
+    let order = ILLUMINA_ORDER;
     let mut sorter = Builder::new()
-        .sort_by(ILLUMINA_ORDER)
-        .chunk_sort(Sequential)
         .codec(DryIceCodec::new())
+        .sort_by(order)
+        .chunk_sort(Sequential)
         .max_buffer_items(2)
         .build();
 
@@ -489,9 +499,10 @@ fn reverse_sequence_order_produces_descending_output() {
         make_record(b"r5", b"ACGTACGT", b"########"),
     ];
 
+    let order = Reverse(ILLUMINA_ORDER);
     let mut sorter = Builder::new()
-        .sort_by(Reverse(ILLUMINA_ORDER))
         .codec(DryIceCodec::new())
+        .sort_by(order)
         .max_buffer_items(2)
         .build();
 
@@ -533,9 +544,10 @@ fn sort_by_length_orders_shortest_first() {
         make_record(b"len12_b", b"TGCATGCATGCA", b"!!!!!!!!!!!!"),
     ];
 
+    let order = LENGTH_ORDER;
     let mut sorter = Builder::new()
-        .sort_by(LENGTH_ORDER)
         .codec(DryIceCodec::new())
+        .sort_by(order)
         .max_buffer_items(2)
         .build();
 
@@ -702,13 +714,13 @@ fn spilling_with_many_flushes_preserves_all_records() {
 #[test]
 fn compact_codecs_round_trip_correctly() {
     let mut sorter = Builder::new()
-        .sort_by_illumina()
         .codec(
             DryIceCodec::new()
                 .two_bit_exact()
                 .binned_quality()
                 .split_names(),
         )
+        .sort_by_illumina()
         .max_buffer_items(100)
         .build();
 
@@ -811,9 +823,10 @@ fn radix_sort_through_pipeline() {
         })
         .collect();
 
+    let order = SequenceOrder::<4>;
     let mut sorter = Builder::new()
-        .sort_by(SequenceOrder::<4>)
         .codec(DryIceCodec::new())
+        .sort_by(order)
         .chunk_sort(RadixThenRefine::<4>)
         .max_buffer_items(50)
         .build();
@@ -986,9 +999,10 @@ fn unkeyed_sort_preserves_exact_sequence_and_quality_ordering() {
     // The unkeyed path uses full (sequence, quality) comparison
     // during merge, so sequence+quality ordering is exact across
     // run boundaries.
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(3)
         .build();
 
@@ -1099,9 +1113,10 @@ fn exact_sequence_sort_matches_reference_across_runs() {
 fn unkeyed_sort_with_variable_length_sequences() {
     // The unkeyed path doesn't have the packed key padding
     // ambiguity, so variable-length sequences sort correctly.
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(3)
         .build();
 
@@ -1143,11 +1158,14 @@ fn sorter_is_send() {
     assert_send(&sorter);
 }
 
-// ── Minimal builder (defaults) ──────────────────────────────
+// ── Explicit codec with default budget ──────────────────────────────
 
 #[test]
-fn minimal_builder_sorts_with_all_defaults() {
-    let mut sorter = Builder::new().sort_by_illumina().build();
+fn explicit_keyed_codec_sorts_with_default_budget() {
+    let mut sorter = Builder::new()
+        .sort_by_illumina()
+        .codec(DryIceCodec::new())
+        .build();
 
     let records = vec![
         make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"),
@@ -1174,8 +1192,8 @@ fn minimal_builder_sorts_with_all_defaults() {
 #[test]
 fn minimal_builder_with_explicit_codec_and_default_budget() {
     let mut sorter = Builder::new()
-        .sort_by_illumina()
         .codec(DryIceCodec::new().two_bit_exact())
+        .sort_by_illumina()
         .build();
 
     sorter
@@ -1199,6 +1217,7 @@ fn minimal_builder_with_explicit_codec_and_default_budget() {
 fn minimal_builder_with_dedup_convenience() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
+        .codec(DryIceCodec::new())
         .dedup_by_sequence()
         .max_buffer_items(100)
         .build();
@@ -1228,6 +1247,7 @@ fn minimal_builder_with_dedup_convenience() {
 fn sort_with_sequential_override() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
+        .codec(DryIceCodec::new())
         .sort_with_sequential()
         .max_buffer_items(100)
         .build();

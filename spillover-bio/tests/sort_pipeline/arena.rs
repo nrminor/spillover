@@ -6,10 +6,10 @@ fn arena_keyed_sorter_sorts_borrowed_record_views() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
-        .arena(&mut arena)
         .chunk_sort(ComparisonSort)
         .measured_budget(1)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
 
     let records = [
@@ -40,8 +40,8 @@ fn arena_keyed_radix_chunk_preserves_record_identity() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
-        .arena(&mut arena)
         .max_buffer_items(65)
+        .arena(&mut arena)
         .build();
 
     for quality in (b'!'..=b'1').rev() {
@@ -76,8 +76,8 @@ fn arena_keyed_default_radix_spills_follow_complete_sequence_order_above_fallbac
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
-        .arena(&mut arena)
         .max_buffer_items(65)
+        .arena(&mut arena)
         .build();
 
     for (name, sequence) in [(b"c", b"C"), (b"n", b"N")] {
@@ -114,11 +114,12 @@ fn arena_keyed_default_radix_spills_follow_complete_sequence_order_above_fallbac
 #[test]
 fn arena_unkeyed_sort_preserves_all_empty_record() {
     let mut arena = SeqRecordArena::new();
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
-        .arena(&mut arena)
+        .sort_by_unkeyed(order)
         .max_buffer_items(1)
+        .arena(&mut arena)
         .build();
 
     let record = SeqRecordView::new(b"", b"", b"");
@@ -139,11 +140,12 @@ fn arena_unkeyed_sort_preserves_all_empty_record() {
 #[test]
 fn arena_unkeyed_sorter_sorts_borrowed_record_views() {
     let mut arena = SeqRecordArena::new();
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
-        .arena(&mut arena)
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
 
     let records = [
@@ -178,11 +180,11 @@ fn arena_keyed_measured_ignores_retained_payload_after_clear() {
     merge_config.write_buffer_bytes = 0;
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .sort_with_sequential()
         .codec(DryIceCodec::new())
+        .sort_with_sequential()
         .merge_config(merge_config)
-        .arena(&mut arena)
         .measured_budget(1)
+        .arena(&mut arena)
         .build();
     let seed = SeqRecordView::new(b"seed", b"A", b"!");
     sorter.push(&seed).expect("seed push should succeed");
@@ -198,11 +200,11 @@ fn arena_keyed_measured_ignores_retained_payload_after_clear() {
     merge_config.write_buffer_bytes = 0;
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .sort_with_sequential()
         .codec(DryIceCodec::new())
+        .sort_with_sequential()
         .merge_config(merge_config)
-        .arena(&mut arena)
         .measured_budget(capacity / 2)
+        .arena(&mut arena)
         .build();
     let record = SeqRecordView::new(b"s", b"A", b"!");
     sorter.push(&record).expect("tiny push should succeed");
@@ -222,11 +224,11 @@ fn arena_keyed_measured_admits_oversized_before_failed_commit() {
     let mut arena = SeqRecordArena::new();
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .sort_with_sequential()
         .codec(DryIceCodec::new())
+        .sort_with_sequential()
         .merge_config(merge_config)
-        .arena(&mut arena)
         .measured_budget(1)
+        .arena(&mut arena)
         .build();
 
     let record = SeqRecordView::new(b"oversized", b"ACGT", b"!!!!");
@@ -263,8 +265,8 @@ fn arena_keyed_measured_preflushes_before_payload_replacement() {
         .codec(DryIceCodec::new())
         .chunk_sort(Sequential)
         .merge_config(merge_config)
-        .arena(&mut arena)
         .measured_budget(budget)
+        .arena(&mut arena)
         .build();
 
     let first = SeqRecordView::new(b"a", b"AC", b"!!");
@@ -299,13 +301,14 @@ fn arena_unkeyed_measured_preflushes_before_payload_replacement() {
     let name_length = capacity.checked_add(1).expect("name length should fit");
     let name = vec![b'n'; name_length];
 
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .chunk_sort(Sequential)
         .merge_config(merge_config)
-        .arena(&mut arena)
         .measured_budget(budget)
+        .arena(&mut arena)
         .build();
 
     let first = SeqRecordView::new(b"a", b"AC", b"!!");
@@ -332,12 +335,13 @@ fn arena_unkeyed_item_retry_does_not_admit_on_failed_spill() {
     let mut merge_config = MergeConfig::default();
     merge_config.temp_dir = Some(manifest);
     let mut arena = SeqRecordArena::new();
+    let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
-        .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .merge_config(merge_config)
-        .arena(&mut arena)
         .max_buffer_items(1)
+        .arena(&mut arena)
         .build();
 
     let first = SeqRecordView::new(b"a", b"AC", b"!!");
@@ -364,10 +368,10 @@ fn terminal_build_clears_preexisting_arena_records() {
     let order = ILLUMINA_ORDER.unkeyed();
     let codec = DryIceCodec::new();
     let mut seeding_sorter = Builder::new()
-        .sort_by_unkeyed(order)
         .codec(codec)
-        .arena(&mut arena)
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
 
     let old_record = SeqRecordView::new(b"old", b"A", b"I");
@@ -378,10 +382,10 @@ fn terminal_build_clears_preexisting_arena_records() {
     assert_eq!(arena.byte_len(), 5, "fixture must retain the old record");
 
     let fresh_sorter = Builder::new()
-        .sort_by_unkeyed(order)
         .codec(codec)
-        .arena(&mut arena)
+        .sort_by_unkeyed(order)
         .max_buffer_items(2)
+        .arena(&mut arena)
         .build();
     drop(fresh_sorter);
 
@@ -395,8 +399,8 @@ fn arena_sorter_clears_arena_after_finish() {
         let mut sorter = Builder::new()
             .sort_by_illumina()
             .codec(DryIceCodec::new())
-            .arena(&mut arena)
             .max_buffer_items(10)
+            .arena(&mut arena)
             .build();
 
         sorter

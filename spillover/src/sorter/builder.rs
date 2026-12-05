@@ -121,6 +121,27 @@ pub struct Builder<SK, Cod, Flush, Cmp = Natural, D = NoDedup, CS = Sequential> 
     config: SorterConfig,
 }
 
+impl<SK, C, L, Cmp, D, CS> Builder<SK, HasCodec<C>, L, Cmp, D, CS> {
+    /// Transform an ordinary codec into a keyed codec while retaining configuration.
+    #[must_use]
+    pub fn map_keyed_codec<Next>(
+        self,
+        transform: impl FnOnce(C) -> Next,
+    ) -> Builder<SK, HasKeyedCodec<Next>, L, Cmp, D, CS> {
+        let HasCodec(codec) = self.codec;
+        let keyed_codec = transform(codec);
+        Builder {
+            sort_key: self.sort_key,
+            codec: HasKeyedCodec(keyed_codec),
+            flush: self.flush,
+            compare: self.compare,
+            dedup: self.dedup,
+            chunk_sort: self.chunk_sort,
+            config: self.config,
+        }
+    }
+}
+
 impl Builder<NeedsSortKey, NeedsCodec, NeedsFlushStrategy> {
     /// Start building a new [`Sorter`].
     #[must_use]

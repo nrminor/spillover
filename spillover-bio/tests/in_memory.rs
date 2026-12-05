@@ -1,17 +1,20 @@
 //! Exercise in-memory sorting of sequencing records.
 
+use spillover_bio::sort::{
+    ILLUMINA_ORPHAN_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER, ORPHAN_PAIR_NAME_ORDER,
+    ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER,
+};
 use std::{cmp::Ordering, convert::Infallible, io::Read};
 
 use dryice::{NameCodec, QualityCodec, SequenceCodec};
 use spillover::{SortedItemsError, compare::Compare};
 use spillover_bio::{
     codec::{DecodedRecord, DryIceCodec},
-    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts},
+    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{
         Builder as ExternalBuilder, CompatibleWith, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER,
         LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER,
-        PAIRED_END_ORDER, Reverse, UnkeyedSequenceOrder,
-        in_memory::{Builder, InMemory},
+        PAIRED_END_ORDER, Reverse, UnkeyedSequenceOrder, in_memory::Builder,
     },
 };
 
@@ -26,6 +29,64 @@ fn fixture() -> Vec<SeqRecord> {
         read("b", "A"),
         read("d", "G"),
     ]
+}
+
+#[test]
+fn typed_memory_collections_support_all_optional_pair_orders() {
+    let records: Vec<ReadPair<SeqRecord, Option<SeqRecord>>> = Vec::new();
+    let _exact = Builder::new()
+        .sort_by(ORPHAN_PAIR_SEQUENCE_EXACT_ORDER)
+        .build_from(records.clone());
+    let _name = Builder::new()
+        .sort_by(ORPHAN_PAIR_NAME_ORDER)
+        .build_from(records.clone());
+    let _quality = Builder::new()
+        .sort_by(ORPHAN_PAIR_QUALITY_ORDER)
+        .build_from(records.clone());
+    let _length = Builder::new()
+        .sort_by(ORPHAN_PAIR_LENGTHS_ORDER)
+        .build_from(records.clone());
+    let _packed = Builder::new()
+        .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
+        .build_from(records.clone());
+    let _reverse = Builder::new()
+        .sort_by(Reverse(Reverse(ILLUMINA_ORPHAN_PAIR_ORDER)))
+        .build_from(records);
+}
+
+struct OptionalPrimaryName;
+
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OptionalPrimaryName {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_name = left.r1().name();
+        let right_name = right.r1().name();
+        left_name.cmp(right_name)
+    }
+}
+
+#[test]
+fn borrowed_optional_pairs_sort_in_place_without_filtering() {
+    let a = SeqRecordView::new(b"a", b"A", b"!");
+    let b = SeqRecordView::new(b"b", b"C", b"#");
+    let c = SeqRecordView::new(b"c", b"G", b"$");
+    let pair = ReadPair::from_optional_mates(Some(b), Some(c)).expect("pair");
+    let single = ReadPair::from_optional_mates(None, Some(a)).expect("single");
+    let mut units = [pair, single];
+    Builder::new()
+        .sort_by(ORPHAN_PAIR_NAME_ORDER)
+        .sort_slice(&mut units);
+    assert_eq!(units[0].r1().name(), b"a");
+    assert_eq!(units[0].r2(), &None);
+    assert_eq!(units[1].r1().name(), b"b");
+    assert_eq!(units[1].r2().as_ref().expect("mate").name(), b"c");
+    let records = units.to_vec();
+    let _custom = Builder::new()
+        .sort_by(OptionalPrimaryName)
+        .build_from(records);
+    Builder::new()
+        .sort_by(Reverse(OptionalPrimaryName))
+        .sort_slice(&mut units);
+    assert_eq!(units[0].r1().name(), b"b");
 }
 
 #[test]
@@ -178,13 +239,13 @@ fn explicit_arena_materialization_copies_only_accepted_records() {
 }
 
 struct ByLength;
+impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for ByLength {
+    type Input = SeqRecord;
+}
 impl<R: SeqRecordParts> Compare<R> for ByLength {
     fn compare(&self, a: &R, b: &R) -> Ordering {
         a.sequence().len().cmp(&b.sequence().len())
     }
-}
-impl CompatibleWith<InMemory> for ByLength {
-    type Input = SeqRecord;
 }
 
 struct ConfigurationNameOrder;
@@ -216,24 +277,28 @@ impl Compare<ReadPair<SeqRecord>> for ConfigurationNameOrder {
 impl CompatibleWith<DryIceCodec> for ConfigurationNameOrder {
     type Input = SeqRecord;
 }
-
-impl CompatibleWith<InMemory> for ConfigurationNameOrder {
+impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for ConfigurationNameOrder {
     type Input = ReadPair<SeqRecord>;
 }
 
 #[test]
 fn same_order_infers_single_external_reads_and_intact_memory_pairs() {
-    // These independent builds have no later pushes to supply an input type.
+    // Disk input follows the codec; memory input follows the collection.
+    let order = ConfigurationNameOrder;
     let _external = ExternalBuilder::new()
-        .sort_by_unkeyed(ConfigurationNameOrder)
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
-    let _memory = Builder::new().sort_by(ConfigurationNameOrder).build();
+    let pairs: Vec<ReadPair<SeqRecord>> = Vec::new();
+    let _memory = Builder::new()
+        .sort_by(ConfigurationNameOrder)
+        .build_from(pairs);
 
+    let order = ConfigurationNameOrder;
     let mut external = ExternalBuilder::new()
-        .sort_by_unkeyed(ConfigurationNameOrder)
         .codec(DryIceCodec::new())
+        .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
     external.push(read("c", "G")).expect("push c");
@@ -291,17 +356,22 @@ impl Compare<Tagged> for ByTag {
 
 fn build_generic_memory_order<O>(order: O)
 where
-    O: CompatibleWith<InMemory, Input = SeqRecord> + Compare<SeqRecord>,
+    O: Compare<SeqRecord>,
 {
-    let _sorter = Builder::new().sort_by(order).build();
+    let records: Vec<SeqRecord> = Vec::new();
+    let _sorter = Builder::new().sort_by(order).build_from(records);
 }
 
 #[test]
-fn empty_builds_infer_inputs_for_custom_and_wrapped_orders() {
-    let _single = Builder::new().sort_by_name().build();
-    let _pair = Builder::new().sort_by_illumina_pairs().build();
-    let _custom = Builder::new().sort_by(ByLength).build();
-    let _nested_reverse = Builder::new().sort_by(Reverse(Reverse(ByLength))).build();
+fn typed_empty_collections_support_custom_and_wrapped_orders() {
+    let records: Vec<SeqRecord> = Vec::new();
+    let pairs: Vec<ReadPair<SeqRecord>> = Vec::new();
+    let _single = Builder::new().sort_by_name().build_from(records.clone());
+    let _pair = Builder::new().sort_by_illumina_pairs().build_from(pairs);
+    let _custom = Builder::new().sort_by(ByLength).build_from(records.clone());
+    let _nested_reverse = Builder::new()
+        .sort_by(Reverse(Reverse(ByLength)))
+        .build_from(records);
     build_generic_memory_order(ByLength);
     build_generic_memory_order(Reverse(Reverse(ByLength)));
     let mut arena = SeqRecordArena::new();
@@ -409,4 +479,53 @@ fn pair_presets_preserve_whole_pairs() {
         PAIR_SEQUENCE_EXACT_ORDER
     );
     check!(Builder::new().sort_by_pair_name(), PAIR_NAME_ORDER);
+}
+
+struct BorrowedOnlyName;
+
+impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for BorrowedOnlyName {
+    type Input = SeqRecord;
+}
+
+impl Compare<SeqRecordView<'_>> for BorrowedOnlyName {
+    fn compare(&self, left: &SeqRecordView<'_>, right: &SeqRecordView<'_>) -> Ordering {
+        left.name().cmp(right.name())
+    }
+}
+
+#[test]
+fn arena_selection_preserves_order_dedup_and_chunk_configuration() {
+    macro_rules! check {
+        ($builder:expr) => {{
+            let mut arena = SeqRecordArena::new();
+            let mut sorter = $builder(&mut arena).build();
+            for name in ["b", "a", "a"] {
+                let record = read(name, "A");
+                sorter.push(&record).expect("admit record");
+            }
+            let output = sorter.finish();
+            let names: Vec<_> = output
+                .map(|record| record.expect("infallible output").name().to_vec())
+                .collect();
+            assert_eq!(names, [b"a".to_vec(), b"b".to_vec()]);
+        }};
+    }
+
+    check!(|arena| Builder::new().arena(arena).sort_by_name().dedup_by_name());
+    check!(|arena| Builder::new().sort_by_name().arena(arena).dedup_by_name());
+    check!(|arena| Builder::new()
+        .chunk_sort(spillover::chunk::Sequential)
+        .arena(arena)
+        .sort_by_name()
+        .dedup_by_name());
+    check!(|arena| Builder::new()
+        .arena(arena)
+        .chunk_sort(spillover::chunk::Sequential)
+        .sort_by_name()
+        .dedup_by_name());
+    check!(|arena| Builder::new()
+        .arena(arena)
+        .sort_by(BorrowedOnlyName)
+        .dedup_by_name()
+        .sort_with_sequential());
 }

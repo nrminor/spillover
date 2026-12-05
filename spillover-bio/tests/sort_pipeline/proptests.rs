@@ -416,8 +416,8 @@ fn raw_pair_sort_attempts_spill_when_second_pair_reaches_buffer_limit() {
         config
     };
     let mut sorter = Builder::new()
-        .sort_by_illumina_pairs()
         .codec(DryIceCodec::new())
+        .sort_by_illumina_pairs()
         .max_buffer_items(2)
         .merge_config(config)
         .build();
@@ -554,12 +554,45 @@ fn raw_name_sort_refines_sixteen_byte_prefixes_and_embedded_zero() {
 const TWO_BIT_SORT: &str = "TwoBitExact accelerated sort";
 const BINNED_SORT: &str = "binned-quality accelerated sort";
 
+fn split_name_inversions(limit: usize) -> Result<usize, String> {
+    let codec = DryIceCodec::new().split_names();
+    let mut sorter = Builder::new()
+        .codec(codec)
+        .sort_by_name()
+        .max_buffer_items(limit)
+        .build();
+    for (index, name) in [
+        b"xxxxxxxxxxxxxxxx ".as_slice(),
+        b"xxxxxxxxxxxxxxxx\tz".as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let record = SeqRecord::new(name, b"A", b"!");
+        sorter.push(record).map_err(|error| {
+            format!(
+                "split-name name sort: admit input record {index}, spill limit {limit}: {error:?}"
+            )
+        })?;
+    }
+    let output = sorter.finish().map_err(|error| {
+        format!("split-name name sort: finalize sorter, spill limit {limit}: {error:?}")
+    })?;
+    let records = collect_decoded_records(output, "split-name name sort", Some(limit))?;
+    let inversions = records
+        .windows(2)
+        .filter(|pair| matches!(pair, [left, right] if left.name() > right.name()))
+        .count();
+    Ok(inversions)
+}
 #[test]
 fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_limit() {
+    let compact_codec = DryIceCodec::new().two_bit_exact();
+    let binned_codec = DryIceCodec::new().binned_quality();
     for limit in [1, 2, 3] {
         let mut compact = Builder::new()
+            .codec(compact_codec)
             .sort_by_illumina()
-            .codec(DryIceCodec::new().two_bit_exact())
             .max_buffer_items(limit)
             .build();
         for (index, (name, sequence, quality)) in [
@@ -580,8 +613,8 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
             collect_decoded_records(compact, TWO_BIT_SORT, Some(limit)).expect("decode records");
         let compact_inversions = count_sequence_quality_inversions(&compact);
         let mut dedup = Builder::new()
+            .codec(compact_codec)
             .sort_by_illumina()
-            .codec(DryIceCodec::new().two_bit_exact())
             .max_buffer_items(limit)
             .dedup_by_sequence()
             .build();
@@ -603,8 +636,8 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
         let residual_duplicates = dedup.len() - distinct_sequences(&dedup).len();
 
         let mut binned = Builder::new()
+            .codec(binned_codec)
             .sort_by_illumina()
-            .codec(DryIceCodec::new().binned_quality())
             .max_buffer_items(limit)
             .build();
         for (index, (name, quality)) in
@@ -626,31 +659,7 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
             .filter(|pair| pair[0].quality() > pair[1].quality())
             .count();
 
-        let mut split = Builder::new()
-            .sort_by_name()
-            .codec(DryIceCodec::new().split_names())
-            .max_buffer_items(limit)
-            .build();
-        for (index, name) in [
-            b"xxxxxxxxxxxxxxxx ".as_slice(),
-            b"xxxxxxxxxxxxxxxx\tz".as_slice(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            split.push(SeqRecord::new(name, b"A", b"!")).unwrap_or_else(|error| {
-                panic!("split-name name sort: admit input record {index}, spill limit {limit}: {error:?}")
-            });
-        }
-        let split = split.finish().unwrap_or_else(|error| {
-            panic!("split-name name sort: finalize sorter and prepare merge, spill limit {limit}: {error:?}")
-        });
-        let split = collect_decoded_records(split, "split-name name sort", Some(limit))
-            .expect("decode records");
-        let name_inversions = split
-            .windows(2)
-            .filter(|pair| pair[0].name() > pair[1].name())
-            .count();
+        let name_inversions = split_name_inversions(limit).expect("split-name order probe");
         println!(
             "limit={limit}: two_bit_inversions={compact_inversions}, binned_inversions={binned_inversions}, split_name_inversions={name_inversions}, residual_sequence_duplicates={residual_duplicates}"
         );
@@ -746,10 +755,10 @@ proptest! {
         let owned_count = 1_usize.checked_add(offset).expect("owned prefix fits");
 
         let mut sorter = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(limit)
+.build();
 
         for (index, record) in records.iter().enumerate() {
             sorter.push(record.clone()).unwrap_or_else(|error| {
@@ -790,11 +799,10 @@ proptest! {
         let records = records_from_sequences(sequences);
         let mut arena = SeqRecordArena::new();
         let mut sorter = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .arena(&mut arena)
-            .max_buffer_items(limit)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(limit)
+.arena(&mut arena).build();
         let mut name = Vec::new();
         let mut sequence = Vec::new();
         let mut quality = Vec::new();
@@ -838,15 +846,15 @@ proptest! {
             .collect();
 
         let mut accelerated = Builder::new()
-            .sort_by_illumina_pairs()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .build();
+.codec(DryIceCodec::new())
+.sort_by_illumina_pairs()
+.max_buffer_items(limit)
+.build();
         let mut exact = Builder::new()
-            .sort_by_pair_sequence_exact()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .build();
+.codec(DryIceCodec::new())
+.sort_by_pair_sequence_exact()
+.max_buffer_items(limit)
+.build();
 
         for (index, pair) in pairs.iter().enumerate() {
             accelerated.push(pair.clone()).unwrap_or_else(|error| {
@@ -917,17 +925,17 @@ proptest! {
     ) {
         let records = records_from_sequences(sequences);
         let mut sequential = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .sort_with_sequential()
-            .max_buffer_items(limit)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.sort_with_sequential()
+.max_buffer_items(limit)
+.build();
         let mut parallel = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .sort_with_parallel()
-            .max_buffer_items(limit)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.sort_with_parallel()
+.max_buffer_items(limit)
+.build();
 
         for (index, record) in records.iter().enumerate() {
             sequential.push(record.clone()).unwrap_or_else(|error| {
@@ -962,21 +970,21 @@ proptest! {
     ) {
         let records = records_from_sequences(sequences);
         let mut accelerated = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(limit)
+.build();
         let mut exact = Builder::new()
-            .sort_by_sequence_exact()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .build();
+.sort_by_sequence_exact()
+.codec(DryIceCodec::new())
+.max_buffer_items(limit)
+.build();
         let mut dedup = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(limit)
-            .dedup_by_sequence()
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(limit)
+.dedup_by_sequence()
+.build();
 
         for (index, record) in records.iter().enumerate() {
             accelerated.push(record.clone()).unwrap_or_else(|error| {
@@ -1030,16 +1038,16 @@ proptest! {
             .collect();
 
         let mut all = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new().binned_quality())
-            .max_buffer_items(limit)
-            .build();
+.codec(DryIceCodec::new().binned_quality())
+.sort_by_illumina()
+.max_buffer_items(limit)
+.build();
         let mut dedup = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new().binned_quality())
-            .max_buffer_items(limit)
-            .dedup_by_sequence()
-            .build();
+.codec(DryIceCodec::new().binned_quality())
+.sort_by_illumina()
+.max_buffer_items(limit)
+.dedup_by_sequence()
+.build();
 
         for (index, record) in records.iter().enumerate() {
             all.push(record.clone()).unwrap_or_else(|error| {
@@ -1091,16 +1099,16 @@ proptest! {
         }
 
         let mut all = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new().two_bit_exact())
-            .max_buffer_items(limit)
-            .build();
+.codec(DryIceCodec::new().two_bit_exact())
+.sort_by_illumina()
+.max_buffer_items(limit)
+.build();
         let mut dedup = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new().two_bit_exact())
-            .max_buffer_items(limit)
-            .dedup_by_sequence()
-            .build();
+.codec(DryIceCodec::new().two_bit_exact())
+.sort_by_illumina()
+.max_buffer_items(limit)
+.dedup_by_sequence()
+.build();
 
         for (index, record) in records.iter().enumerate() {
             all.push(record.clone()).unwrap_or_else(|error| {
@@ -1153,16 +1161,16 @@ proptest! {
             .collect();
 
         let mut all = Builder::new()
-            .sort_by_name()
-            .codec(DryIceCodec::new().split_names())
-            .max_buffer_items(limit)
-            .build();
+.codec(DryIceCodec::new().split_names())
+.sort_by_name()
+.max_buffer_items(limit)
+.build();
         let mut dedup = Builder::new()
-            .sort_by_name()
-            .codec(DryIceCodec::new().split_names())
-            .max_buffer_items(limit)
-            .dedup_by_name()
-            .build();
+.codec(DryIceCodec::new().split_names())
+.sort_by_name()
+.max_buffer_items(limit)
+.dedup_by_name()
+.build();
 
         for (index, record) in records.iter().enumerate() {
             all.push(record.clone()).unwrap_or_else(|error| {
@@ -1237,10 +1245,10 @@ proptest! {
         buffer_size in 2usize..20,
     ) {
         let mut sorter = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(buffer_size)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(buffer_size)
+.build();
 
         for rec in &records {
             sorter.push(rec.clone()).expect("push");
@@ -1271,10 +1279,10 @@ proptest! {
         buffer_size in 2usize..20,
     ) {
         let mut sorter = Builder::new()
-            .sort_by_illumina()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(buffer_size)
-            .build();
+.sort_by_illumina()
+.codec(DryIceCodec::new())
+.max_buffer_items(buffer_size)
+.build();
 
         for rec in &records {
             sorter.push(rec.clone()).expect("push");
@@ -1324,10 +1332,10 @@ proptest! {
         buffer_size in 2usize..10,
     ) {
         let mut sorter = Builder::new()
-            .sort_by_name()
-            .codec(DryIceCodec::new())
-            .max_buffer_items(buffer_size)
-            .build();
+.sort_by_name()
+.codec(DryIceCodec::new())
+.max_buffer_items(buffer_size)
+.build();
 
         for rec in &records {
             sorter.push(rec.clone()).expect("push");

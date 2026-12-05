@@ -36,8 +36,8 @@ fn sorted_record_stream_writes_to_custom_sink() {
 fn mixed_output_preserves_name_history() {
     let mut sorter = Builder::new()
         .sort_by_name()
-        .dedup_by_name()
         .codec(DryIceCodec::new())
+        .dedup_by_name()
         .max_buffer_items(1)
         .build();
 
@@ -75,6 +75,7 @@ fn mixed_output_preserves_name_history() {
 fn mixed_output_preserves_adjacent_sequence_history_without_global_dedup() {
     let mut sorter = Builder::new()
         .sort_by_name()
+        .codec(DryIceCodec::new())
         .dedup_by_sequence()
         .max_buffer_items(1)
         .build();
@@ -167,7 +168,11 @@ fn bio_dedup_modes_share_history_between_owned_and_borrowed_traversal() {
 
 #[test]
 fn bio_default_output_uses_no_dedup_and_preserves_duplicates_across_traversals() {
-    let mut sorter = Builder::new().sort_by_name().max_buffer_items(1).build();
+    let mut sorter = Builder::new()
+        .sort_by_name()
+        .codec(DryIceCodec::new())
+        .max_buffer_items(1)
+        .build();
     let records = [
         make_record(b"a", b"A", b"!"),
         make_record(b"a", b"A", b"!"),
@@ -200,7 +205,10 @@ fn bio_builder_each_dedup_mode_across_spills() {
     ];
 
     for mode in 0..3 {
-        let builder = Builder::new().sort_by_name().max_buffer_items(1);
+        let builder = Builder::new()
+            .sort_by_name()
+            .codec(DryIceCodec::new())
+            .max_buffer_items(1);
         let builder = match mode {
             0 => builder.dedup_by_name(),
             1 => builder.dedup_by_sequence(),
@@ -224,8 +232,8 @@ fn bio_builder_each_dedup_mode_across_spills() {
 }
 
 macro_rules! check_bio_dedup_output {
-    ($builder:expr, $record:ident => $input:expr) => {{
-        let mut sorter = $builder.build();
+    ($sorter:expr, $record:ident => $input:expr) => {{
+        let mut sorter = $sorter;
         let records = [
             make_record(b"a", b"A", b"!"),
             make_record(b"a", b"A", b"!"),
@@ -252,88 +260,98 @@ macro_rules! check_bio_dedup_output {
 
 #[test]
 fn dedup_survives_owned_configuration_in_all_build_modes() {
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .sort_by_illumina()
-            .max_buffer_items(1),
-        record => record.clone()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .sort_by_illumina()
-            .measured_budget(1)
-            .sort_with_sequential(),
-        record => record.clone()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .sort_by_sequence_exact()
-            .max_buffer_items(1),
-        record => record.clone()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .sort_by_sequence_exact()
-            .measured_budget(1),
-        record => record.clone()
-    );
+    let codec = DryIceCodec::new();
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence_and_quality()
+        .sort_by_illumina()
+        .max_buffer_items(1)
+        .build();
+    check_bio_dedup_output!(sorter, record => record.clone());
+
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence_and_quality()
+        .sort_by_illumina()
+        .measured_budget(1)
+        .sort_with_sequential()
+        .build();
+    check_bio_dedup_output!(sorter, record => record.clone());
+
+    let codec = DryIceCodec::new();
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence_and_quality()
+        .sort_by_sequence_exact()
+        .max_buffer_items(1)
+        .build();
+    check_bio_dedup_output!(sorter, record => record.clone());
+
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence_and_quality()
+        .sort_by_sequence_exact()
+        .measured_budget(1)
+        .build();
+    check_bio_dedup_output!(sorter, record => record.clone());
 }
 
 #[test]
 fn dedup_survives_arena_configuration_in_all_build_modes() {
     let mut arena = SeqRecordArena::new();
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .arena(&mut arena)
-            .sort_by_illumina()
-            .max_buffer_items(1),
-        record => &record.as_view()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .arena(&mut arena)
-            .dedup_by_sequence_and_quality()
-            .sort_by_illumina()
-            .measured_budget(1)
-            .sort_with_sequential(),
-        record => &record.as_view()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence_and_quality()
-            .sort_by_sequence_exact()
-            .arena(&mut arena)
-            .max_buffer_items(1),
-        record => &record.as_view()
-    );
-    check_bio_dedup_output!(
-        Builder::new()
-            .sort_by_sequence_exact()
-            .dedup_by_sequence_and_quality()
-            .arena(&mut arena)
-            .measured_budget(1),
-        record => &record.as_view()
-    );
+    let codec = DryIceCodec::new();
+    let sorter = Builder::new()
+        .dedup_by_sequence_and_quality()
+        .sort_by_illumina()
+        .codec(codec)
+        .max_buffer_items(1)
+        .arena(&mut arena)
+        .build();
+    check_bio_dedup_output!(sorter, record => &record.as_view());
+
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence_and_quality()
+        .sort_by_illumina()
+        .measured_budget(1)
+        .sort_with_sequential()
+        .arena(&mut arena)
+        .build();
+    check_bio_dedup_output!(sorter, record => &record.as_view());
+
+    let codec = DryIceCodec::new();
+    let sorter = Builder::new()
+        .dedup_by_sequence_and_quality()
+        .sort_by_sequence_exact()
+        .codec(codec)
+        .max_buffer_items(1)
+        .arena(&mut arena)
+        .build();
+    check_bio_dedup_output!(sorter, record => &record.as_view());
+
+    let sorter = Builder::new()
+        .codec(codec)
+        .sort_by_sequence_exact()
+        .dedup_by_sequence_and_quality()
+        .measured_budget(1)
+        .arena(&mut arena)
+        .build();
+    check_bio_dedup_output!(sorter, record => &record.as_view());
 }
 
 #[test]
 fn repeated_dedup_selection_uses_the_last_mode() {
-    check_bio_dedup_output!(
-        Builder::new()
-            .dedup_by_sequence()
-            .sort_by_illumina()
-            .dedup_by_name()
-            .max_buffer_items(1)
-            .dedup_by_sequence_and_quality(),
-        record => record.clone()
-    );
+    let codec = DryIceCodec::new();
+    let sorter = Builder::new()
+        .codec(codec)
+        .dedup_by_sequence()
+        .sort_by_illumina()
+        .dedup_by_name()
+        .max_buffer_items(1)
+        .dedup_by_sequence_and_quality()
+        .build();
+    check_bio_dedup_output!(sorter, record => record.clone());
 }
-
 impl Iterator for BioEvents {
     type Item = Result<SeqRecord, &'static str>;
 
@@ -437,8 +455,8 @@ fn bio_dedup_borrowed_delivery_preserves_source_and_sink_errors() {
 fn sorted_record_stream_applies_dedup_when_writing_to_sink() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .dedup_by_sequence()
         .codec(DryIceCodec::new())
+        .dedup_by_sequence()
         .max_buffer_items(2)
         .build();
 

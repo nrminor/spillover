@@ -25,15 +25,14 @@ buffers.
 Finished output supports owned iteration or borrowed
 `output.items().try_for_each(...)` traversal. Both share adjacent deduplication
 history. Custom orders implement Core's comparison/key traits and grant
-`CompatibleWith<C>` with an owned input for each supported base codec or
-`sort::in_memory::InMemory` configuration.
+`CompatibleWith<C>` for each supported base codec, including an associated
+owned input type. Empty memory-only sorters use a separate `InMemory` grant.
 Custom chunk sorters implement Core's algorithm traits directly.
 
 Whole read pairs use the same builder and sorting lifecycle:
 
 ```rust
 use spillover_bio::{Builder, ReadPair, SeqRecord};
-
 let mut sorter = Builder::new()
     .sort_by_illumina_pairs()
     .max_buffer_items(1)
@@ -54,15 +53,37 @@ not validate identity. Optional `pair.validate_with(callback)` borrows the pair
 and preserves the application's error type. Sorting and decoding never invoke it.
 Do not use `zip` to silently truncate unequal input streams.
 
+Select an optional-pair order to sort complete pairs and single reads together:
+
+```rust
+use spillover_bio::{Builder, DryIceCodec, ReadPair, SeqRecord, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
+
+let order = ILLUMINA_ORPHAN_PAIR_ORDER;
+let mut sorter = Builder::new().sort_by(order).codec(DryIceCodec::new()).build();
+let first = SeqRecord::new("read/1", "AC", "!!");
+let unit = ReadPair::from_optional_mates(Some(first), None);
+if let Some(unit) = unit {
+    sorter.push(unit)?;
+}
+let output = sorter.finish()?;
+for result in output {
+    let (read, optional_mate) = result?.into_mates();
+}
+```
+
+Complete pairs stay together; a lone R2 becomes the leading read.
+Orphan-tolerant disk sorting supports raw codecs only.
+
 `sort_by_pair_sequence_exact()` compares `(seq1, seq2, qual1, qual2, name1, name2)`.
 `sort_by_illumina_pairs()` compares a 38-byte R1 packed key first, then that full
 tuple. The 64-byte variant is `sort_by(ILLUMINA_250_PAIR_ORDER)`.
 `sort_by_pair_name()` compares both names; `PAIR_QUALITY_ORDER` and
-`PAIR_LENGTHS_ORDER` work with `sort_by_unkeyed`. Reversal changes ordering,
+`PAIR_LENGTHS_ORDER` work with `sort_by_unkeyed(...)`.
+Reversal changes ordering,
 never mate roles. Equal pairs have no stable-input-order guarantee.
 
-Initial pair sorting uses raw component encodings, sequential comparison sorting,
-and preserves duplicates. Single-record dedup selectors and arena storage are
+Built-in pair orders support raw component encodings and preserve duplicates.
+The packed pair helper uses sequential chunk sorting by default. Single-record dedup selectors and arena storage are
 rejected for pair input. Existing `sort_by_paired_end()` still sorts individual
 reads with a wider key; it does not assemble or sort pairs.
 
@@ -73,21 +94,37 @@ but do not establish biological pairing. Each open merge cursor eagerly retains
 both owned mates plus block buffers; the measured active-window budget is not a
 process-RSS limit.
 
-Custom orders declare configuration grants for each supported codec:
+Custom orders grant each base codec they support:
 
 ```rust
 impl CompatibleWith<DryIceCodec> for MyOrder {
-    type Input = SeqRecord; // or ReadPair<SeqRecord>
+    type Input = SeqRecord;
+}
+impl CompatibleWith<DryIceCodec> for MyPairOrder {
+    type Input = ReadPair<SeqRecord>;
 }
 ```
 
-The default `DryIceCodec` grant accepts raw encodings only. Changing encodings
-may use a separately declared owned input. Extensions must establish ordering coherence
-through encoding and repeated merges; a grant does not prove it.
-Default output now carries core `NoDedup`; selecting a dedup method changes the
-builder/output type to `RecordDedup`. Ordinary method chains retain their
-spelling, but conditional reassignment into the default builder type must be
-restructured. `SortedRecordStream<I>` names the explicit-dedup stream.
+A grant does not prove ordering coherence: extensions must establish it through
+encoding and repeated merges. The stable order grant determines owned input.
+Use `.arena(&mut arena).build()` for single-read arena ingress; memory-only
+collections use `InMemoryBuilder::new().sort_by(order).build_from(records)`.
+
+The default budget is 1 GiB of modeled initial-spill memory, with sequential
+chunk sorting and no deduplication. Named helpers select their established
+algorithms; the default codec is raw DryIce. Even below the spill threshold, external `finish()` serializes residual
+input. Choose `InMemoryBuilder` for codec-free sorting.
+
+An opt-in `experimental-builder` feature explores a simpler builder where the
+codec cursor determines owned input and keyed codecs are assembled internally. It
+exposes `experimental::Builder`, `experimental::CompatibleWith`, and
+`experimental::in_memory::Builder`, without changing the stable builders.
+This experimental API can change during 1.x and may become a Bio 2 candidate
+or be retired. Enable it with:
+
+```toml
+spillover-bio = { version = "1", features = ["experimental-builder"] }
+```
 
 See [`examples/07_arena_backed_ingest.rs`](./examples/07_arena_backed_ingest.rs)
 for a small arena-backed example.
