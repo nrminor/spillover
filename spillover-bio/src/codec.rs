@@ -13,6 +13,13 @@
 //! These base codecs are `Copy` configuration markers. Pair sorting wraps
 //! them with pair framing: the adapters encode and decode both mates together.
 //! Stateful writers and cursors are created by the merge engine as needed.
+//!
+//! Codec extensions use `DryIce` 0.5 types. Custom quality codecs declare
+//! `type Retention = dryice::WithQuality` when retaining qualities. Generic
+//! consumers of decoded fields should require `DecodedRecord<...>: SeqRecordParts`.
+//! Writing requires equal sequence and quality lengths; matching empty fields
+//! remain valid. Omitted-quality runs can be read with an empty quality slice,
+//! but the built-in omitted-quality codec cannot encode sortable runs.
 
 use std::{
     io::{Read, Write},
@@ -21,15 +28,15 @@ use std::{
 
 use dryice::{
     DryIceError, DryIceReader, DryIceWriter, NameCodec, OmittedQualityCodec, QualityCodec,
-    RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey, SeqRecordLike, SequenceCodec,
-    TwoBitExactCodec, TwoBitLossyNCodec,
+    RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey, SequenceCodec, TwoBitExactCodec,
+    TwoBitLossyNCodec,
 };
 use spillover::codec::{
     Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
     KeyedCodecWriter, TakeOwned,
 };
 
-use crate::record::{SeqRecord, SeqRecordParts};
+use crate::record::{SeqRecord, SeqRecordParts, dryice_view};
 
 /// Opts a sequence, quality, and name codec combination into run encoding.
 ///
@@ -63,6 +70,7 @@ use crate::record::{SeqRecord, SeqRecordParts};
 ///
 /// struct MyQuality;
 /// impl QualityCodec for MyQuality {
+///     type Retention = dryice::WithQuality;
 ///     const TYPE_TAG: [u8; 16] = *b"custom:qual:raw!";
 ///     const LOSSY: bool = false;
 ///     const IS_IDENTITY: bool = true;
@@ -166,6 +174,7 @@ impl Default for DryIceCodec {
 
 impl<S, Q, N> DryIceCodec<S, Q, N> {
     /// Set the target number of records per dryice block.
+    /// A zero target writes one record per block.
     #[must_use]
     pub const fn with_block_records(mut self, n: usize) -> Self {
         self.target_block_records = n;
@@ -299,6 +308,7 @@ impl<K, S, Q, N> Copy for KeyedDryIceCodec<K, S, Q, N> {}
 
 impl<K, S, Q, N> KeyedDryIceCodec<K, S, Q, N> {
     /// Set the target number of records per dryice block.
+    /// A zero target writes one record per block.
     #[must_use]
     pub const fn with_block_records(mut self, n: usize) -> Self {
         self.target_block_records = n;
@@ -308,30 +318,29 @@ impl<K, S, Q, N> KeyedDryIceCodec<K, S, Q, N> {
 
 // ── Writer adapters ──────────────────────────────────────────
 
-pub(crate) struct SeqRecordPartsAdapter<'a, R: ?Sized>(pub(crate) &'a R);
-
-impl<R: SeqRecordParts + ?Sized> SeqRecordLike for SeqRecordPartsAdapter<'_, R> {
-    fn name(&self) -> &[u8] {
-        self.0.name()
-    }
-
-    fn sequence(&self) -> &[u8] {
-        self.0.sequence()
-    }
-
-    fn quality(&self) -> &[u8] {
-        self.0.quality()
-    }
-}
-
 /// Dryice writer implementing Core's ordinary or keyed writing capability.
+///
+/// Construction errors are reported by the first write or by finishing an
+/// empty run. Input lengths are checked before native writing; rejection leaves
+/// the native writer untouched. Once called, the native writer controls recovery
+/// from I/O and encoding failures.
 pub struct WriterAdapter<W, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>(
-    DryIceWriter<W, S, Q, N, K>,
+    Result<DryIceWriter<W, S, Q, N, K>, DryIceError>,
 );
 
 impl<W: Write, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> WriterAdapter<W, S, Q, N, K> {
+    fn write_with(
+        &mut self,
+        write: impl FnOnce(&mut DryIceWriter<W, S, Q, N, K>) -> Result<(), DryIceError>,
+    ) -> Result<(), DryIceError> {
+        match &mut self.0 {
+            Ok(writer) => write(writer),
+            Err(error) => Err(std::mem::replace(error, DryIceError::OperationFailed)),
+        }
+    }
+
     fn finish(self) -> Result<(), DryIceError> {
-        self.0.finish().map(|_| ())
+        self.0?.finish().map(|_| ())
     }
 }
 
@@ -343,8 +352,10 @@ impl<W: Write, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K: RecordKey>
         item: &R,
         key: &K,
     ) -> Result<(), DryIceError> {
-        self.0
-            .write_record_with_key(&SeqRecordPartsAdapter(item), key)
+        self.write_with(|writer| {
+            let view = dryice_view(item)?;
+            writer.write_record_with_key(view, key)
+        })
     }
 }
 
@@ -354,7 +365,10 @@ impl<W: Write, S: SequenceCodec, Q: QualityCodec, N: NameCodec, R: SeqRecordPart
     type Error = DryIceError;
 
     fn write(&mut self, item: &R) -> Result<(), DryIceError> {
-        self.0.write_record(&SeqRecordPartsAdapter(item))
+        self.write_with(|writer| {
+            let view = dryice_view(item)?;
+            writer.write_record(view)
+        })
     }
 
     fn finish(self) -> Result<(), DryIceError> {
@@ -386,6 +400,25 @@ impl<
 
 // ── Reader adapters ──────────────────────────────────────────
 
+/// Maps native quality presence to Bio's existing three-field read interface.
+pub(crate) trait QualityBytes: dryice::QualityPresence {
+    fn quality<'a>(view: &dryice::SeqRecordView<'a, Self>) -> &'a [u8]
+    where
+        Self: Sized;
+}
+
+impl QualityBytes for dryice::WithQuality {
+    fn quality<'a>(view: &dryice::SeqRecordView<'a, Self>) -> &'a [u8] {
+        view.quality()
+    }
+}
+
+impl QualityBytes for dryice::WithoutQuality {
+    fn quality<'a>(_: &dryice::SeqRecordView<'a, Self>) -> &'a [u8] {
+        &[]
+    }
+}
+
 /// Read-only access to the current record in native dryice decoding storage.
 ///
 /// Cursors lend this facade through [`CodecCursor::with_current`]. It exposes
@@ -397,6 +430,8 @@ pub struct DecodedRecord<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> 
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> SeqRecordParts
     for DecodedRecord<R, S, Q, N, K>
+where
+    Q::Retention: QualityBytes,
 {
     fn name(&self) -> &[u8] {
         self.reader.name()
@@ -407,7 +442,7 @@ impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> SeqRecordParts
     }
 
     fn quality(&self) -> &[u8] {
-        self.reader.quality()
+        Q::Retention::quality(&self.reader.view())
     }
 }
 
@@ -469,6 +504,8 @@ impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> CodecCursor
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K> TakeOwned
     for ReaderAdapter<R, S, Q, N, K>
+where
+    DecodedRecord<R, S, Q, N, K>: SeqRecordParts,
 {
     type Owned = SeqRecord;
 
@@ -506,13 +543,14 @@ impl<R: SeqRecordParts + ?Sized, S: RunCompatibleWith<Q, N>, Q: QualityCodec, N:
     type Writer<W: Write> = WriterAdapter<W, S, Q, N, dryice::NoRecordKey>;
 
     fn writer<W: Write>(&self, dest: W) -> Self::Writer<W> {
+        let target_block_records = self.target_block_records.max(1);
         WriterAdapter(
             DryIceWriter::builder()
                 .inner(dest)
                 .sequence_codec::<S>()
                 .quality_codec::<Q>()
                 .name_codec::<N>()
-                .target_block_records(self.target_block_records)
+                .target_block_records(target_block_records)
                 .build(),
         )
     }
@@ -551,6 +589,7 @@ impl<
     type KeyedWriter<W: Write> = WriterAdapter<W, S, Q, N, K>;
 
     fn keyed_writer<W: Write>(&self, dest: W) -> Self::KeyedWriter<W> {
+        let target_block_records = self.target_block_records.max(1);
         WriterAdapter(
             DryIceWriter::builder()
                 .inner(dest)
@@ -558,7 +597,7 @@ impl<
                 .quality_codec::<Q>()
                 .name_codec::<N>()
                 .record_key::<K>()
-                .target_block_records(self.target_block_records)
+                .target_block_records(target_block_records)
                 .build(),
         )
     }
@@ -646,9 +685,10 @@ mod tests {
             let mut writer = DryIceWriter::builder()
                 .inner(Vec::new())
                 .omit_quality()
-                .build();
+                .build()
+                .expect("build the native omitted-quality writer");
             writer
-                .write_record(&SeqRecordPartsAdapter(&original))
+                .write_record(&original)
                 .expect("write the raw-sequence fixture with the native omitted-quality writer");
             writer
                 .finish()
@@ -714,6 +754,7 @@ mod tests {
     ) where
         S: RunCompatibleWith<Q, N>,
         Q: QualityCodec,
+        Q::Retention: QualityBytes,
         N: NameCodec,
     {
         let input = SeqRecord::new(b"read description", b"aCRN", b"!#5I");

@@ -89,6 +89,7 @@
 !/spillover-bio/src/sort/in_memory.rs
 !/spillover-bio/src/radix.rs
 !/spillover-bio/tests
+!/spillover-bio/tests/dryice_migration.rs
 !/spillover-bio/tests/sort_ordering.rs
 !/spillover-bio/tests/sort_pipeline.rs
 !/spillover-bio/tests/sort_pipeline

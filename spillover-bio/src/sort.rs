@@ -31,10 +31,10 @@ use spillover::{
 };
 
 use crate::{
-    codec::{DryIceCodec, KeyedDryIceCodec, PairCodec, SeqRecordPartsAdapter},
+    codec::{DryIceCodec, KeyedDryIceCodec, PairCodec},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
-    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
+    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView, dryice_view},
 };
 
 pub mod in_memory;
@@ -110,7 +110,7 @@ mod sealed {
     /// `HasCodec` passes through the configured choice.
     pub trait ResolveCodec {
         type S: crate::codec::RunCompatibleWith<Self::Q, Self::N> + Copy + 'static;
-        type Q: dryice::QualityCodec + Copy + 'static;
+        type Q: dryice::QualityCodec<Retention = dryice::WithQuality> + Copy + 'static;
         type N: dryice::NameCodec + Copy + 'static;
 
         fn resolve(self) -> crate::codec::DryIceCodec<Self::S, Self::Q, Self::N>;
@@ -731,7 +731,7 @@ impl sealed::ResolveCodec for NeedsCodec {
 impl<S, Q, N> sealed::ResolveCodec for HasCodec<S, Q, N>
 where
     S: crate::codec::RunCompatibleWith<Q, N> + Copy + 'static,
-    Q: QualityCodec + Copy + 'static,
+    Q: QualityCodec<Retention = dryice::WithQuality> + Copy + 'static,
     N: NameCodec + Copy + 'static,
 {
     type S = S;
@@ -941,7 +941,8 @@ where
     type Error = dryice::DryIceError;
 
     fn write_record<R: SeqRecordParts + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error> {
-        self.write_record(&SeqRecordPartsAdapter(record))
+        let view = dryice_view(record)?;
+        self.write_record(view)
     }
 }
 

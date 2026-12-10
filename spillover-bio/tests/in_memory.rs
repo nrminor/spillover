@@ -258,6 +258,8 @@ impl Compare<SeqRecord> for ConfigurationNameOrder {
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
     Compare<DecodedRecord<R, S, Q, N, K>> for ConfigurationNameOrder
+where
+    DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
 {
     fn compare(
         &self,

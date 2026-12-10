@@ -527,7 +527,10 @@ fn sorted_record_stream_writes_to_dryice_writer() {
         .expect("push");
 
     let mut output = Vec::new();
-    let mut writer = dryice::DryIceWriter::builder().inner(&mut output).build();
+    let mut writer = dryice::DryIceWriter::builder()
+        .inner(&mut output)
+        .build()
+        .expect("build the native output writer");
     sorter
         .finish()
         .expect("finish should succeed")

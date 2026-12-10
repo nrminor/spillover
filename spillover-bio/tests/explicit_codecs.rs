@@ -138,6 +138,8 @@ impl Compare<SeqRecordView<'_>> for BorrowedLength {
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
     Compare<DecodedRecord<R, S, Q, N, K>> for BorrowedLength
+where
+    DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
 {
     fn compare(
         &self,
@@ -339,6 +341,8 @@ mod facade {
 
     impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
         Compare<DecodedRecord<R, S, Q, N, K>> for BorrowedLength
+    where
+        DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
     {
         fn compare(
             &self,

@@ -215,7 +215,10 @@ where
     }
 }
 
-impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for PairCodec<DryIceCodec<S, Q, N>> {
+impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for PairCodec<DryIceCodec<S, Q, N>>
+where
+    Q::Retention: super::QualityBytes,
+{
     type Error = PairCodecError;
     type Cursor<R: Read> = PairCursor<<DryIceCodec<S, Q, N> as Codec>::Cursor<R>>;
 
@@ -231,6 +234,8 @@ impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for PairCodec<DryIce
 
 impl<K: RecordKey + Clone + PartialEq, S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec
     for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
+where
+    Q::Retention: super::QualityBytes,
 {
     type Error = PairCodecError;
     type Cursor<R: Read> = KeyedPairCursor<<KeyedDryIceCodec<K, S, Q, N> as Codec>::Cursor<R>, K>;
@@ -248,6 +253,8 @@ impl<K: RecordKey + Clone + PartialEq, S: SequenceCodec, Q: QualityCodec, N: Nam
 
 impl<K: RecordKey + Clone + PartialEq, S: SequenceCodec, Q: QualityCodec, N: NameCodec> KeyedCodec
     for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
+where
+    Q::Retention: super::QualityBytes,
 {
     type Key = K;
     type KeyedCursor<R: Read> = <Self as Codec>::Cursor<R>;
@@ -281,6 +288,8 @@ where
 
 impl<R: SeqRecordParts, S: RunCompatibleWith<Q, N>, Q: QualityCodec, N: NameCodec>
     EncodeRun<ReadPair<R>> for PairCodec<DryIceCodec<S, Q, N>>
+where
+    Q::Retention: super::QualityBytes,
 {
     type Writer<W: Write> = PairWriter<<DryIceCodec<S, Q, N> as EncodeRun<R>>::Writer<W>>;
 
@@ -322,6 +331,8 @@ impl<
     Q: QualityCodec,
     N: NameCodec,
 > EncodeKeyedRun<ReadPair<R>> for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
+where
+    Q::Retention: super::QualityBytes,
 {
     type KeyedWriter<W: Write> = KeyedPairWriter<W, S, Q, N, K>;
 

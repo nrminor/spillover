@@ -576,6 +576,23 @@ impl From<dryice::SeqRecord> for SeqRecord {
     }
 }
 
+pub(crate) fn dryice_view<R: SeqRecordParts + ?Sized>(
+    record: &R,
+) -> Result<dryice::SeqRecordView<'_>, dryice::DryIceError> {
+    let name = record.name();
+    let sequence = record.sequence();
+    let quality = record.quality();
+    let sequence_len = sequence.len();
+    let quality_len = quality.len();
+    if sequence_len != quality_len {
+        return Err(dryice::DryIceError::MismatchedSequenceAndQualityLengths {
+            sequence_len,
+            quality_len,
+        });
+    }
+    Ok(dryice::SeqRecordView::from_slices(name, sequence, quality))
+}
+
 impl TryFrom<SeqRecord> for dryice::SeqRecord {
     type Error = dryice::DryIceError;
 
@@ -587,7 +604,8 @@ impl TryFrom<SeqRecord> for dryice::SeqRecord {
     /// Returns [`dryice::DryIceError::MismatchedSequenceAndQualityLengths`] when
     /// sequence and quality lengths differ.
     fn try_from(record: SeqRecord) -> Result<Self, Self::Error> {
-        Self::from_slices(record.name(), record.sequence(), record.quality())
+        let view = dryice_view(&record)?;
+        Self::from_slices(view.name(), view.sequence(), view.quality())
     }
 }
 

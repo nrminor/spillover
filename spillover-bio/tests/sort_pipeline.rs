@@ -9,7 +9,6 @@ use std::{
     ops::Add,
 };
 
-use dryice::SeqRecordLike;
 use proptest::{prelude::*, test_runner::FileFailurePersistence};
 use spillover::{
     FanIn, SortedItemsError,
