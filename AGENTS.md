@@ -39,7 +39,11 @@ Memory budgets are the user's business. The library should respect them precisel
 1. Run `mise install` to install the locked project toolchain.
 2. Run `mise run setup` if `.agents/repos/` is empty. The reference implementations in `sra-taxa-rs` (particularly `sra-taxa-build/src/merge.rs` and `sra-taxa-build/src/engine.rs`) and `haveitnway` are essential context.
 3. Run `mise tasks` and use the mise tasks for all standard operations.
-4. Run `mise run check` before every commit. jj does not run hooks.
+
+## Before Committing
+
+1. For each library change, have `@semver-nag` review the diff against its parent(s). Account for public declarations, re-exports, trait implementations, associated-type projections and generic bounds, including doc-hidden items. Use the narrowest workable visibility. Justify wider exposure, check downstream callsites and resolve compatibility findings before committing. If the reviewer is unavailable, ask the maintainer before proceeding.
+2. Run `mise run check` before every commit. jj does not run hooks.
 
 ## Prohibited Actions
 
