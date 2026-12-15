@@ -3,7 +3,6 @@
 use std::{
     io::{Read, Write},
     marker::PhantomData,
-    mem,
 };
 
 use dryice::{DryIceError, RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey};
@@ -16,15 +15,21 @@ use spillover::{
     key::Keyed,
 };
 
-use super::{DryIceCodec, KeyedDryIceCodec, reader::ReaderAdapter, writer::WriterAdapter};
+use super::{
+    DryIceCodec, KeyedDryIceCodec,
+    reader::{ReaderAdapter, read_mate},
+    writer::WriterAdapter,
+};
 use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames nonempty pairs and single reads over raw `DryIce` temporary runs.
 ///
 /// Only raw sequence, quality, and name codecs are supported. Each biological
 /// read carries a frame byte. A keyed writer clones the supplied key once per
-/// unit; custom key clones may allocate. Cursors retain up to two owned reads
-/// per run in addition to `DryIce` buffers.
+/// unit; custom key clones may allocate. Borrowed traversal reuses two buffers
+/// per open run, retaining the second across singletons. Each retains capacity
+/// for its largest read outside the active-window budget. Owned traversal
+/// takes the buffers of present reads, including any spare capacity.
 /// Keyed physical type tags identify the framing version and logical key schema.
 ///
 /// Framing detects invalid transitions and mismatched pair keys, not arbitrary
@@ -213,33 +218,92 @@ impl<K: RecordKey> RecordKey for FrameKey<K> {
     }
 }
 
-enum Position<T> {
-    Ready,
-    Current(T),
-    Ended,
-}
-
-impl<T> Position<T> {
-    fn decoded(item: Option<T>) -> Self {
-        item.map_or_else(|| Self::Ended, Self::Current)
-    }
-
-    const fn current(&self) -> Option<&T> {
-        match self {
-            Self::Current(item) => Some(item),
-            Self::Ready | Self::Ended => None,
-        }
-    }
-
-    fn into_owned(self) -> (Self, Option<T>) {
-        match self {
-            Self::Current(item) => (Self::Ready, Some(item)),
-            position => (position, None),
-        }
-    }
-}
-
 type Unit = ReadPair<SeqRecord, Option<SeqRecord>>;
+
+struct Position<K> {
+    current: Option<(Unit, K)>,
+    // A singleton has no visible R2, but the next pair can reuse its storage.
+    spare_mate: Option<SeqRecord>,
+    ended: bool,
+}
+
+impl<K: PartialEq> Position<K> {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            spare_mate: None,
+            ended: false,
+        }
+    }
+
+    fn advance<C, F>(
+        &mut self,
+        inner: &mut C,
+        unpack: impl Fn(F) -> (FrameTag, K),
+    ) -> Result<bool, OrphanPairCodecError>
+    where
+        C: KeyedCodecCursor<F, Error = DryIceError>,
+        C::Record: QualityPart,
+    {
+        if self.ended {
+            return Ok(false);
+        }
+        // Clear the key before reading and expose nothing on a partial frame.
+        self.ended = true;
+        let previous = self.current.take().map(|(unit, _)| unit.into_mates());
+        let (r1, mate) = previous.unzip();
+        let r2 = mate.flatten().or_else(|| self.spare_mate.take());
+        if !inner.advance()? {
+            return Ok(false);
+        }
+
+        let physical = inner
+            .current_key()?
+            .ok_or(OrphanPairCodecError::MissingCurrent)?;
+        let (tag, key) = unpack(physical);
+        if tag == FrameTag::PairSecond {
+            return Err(OrphanPairCodecError::UnexpectedFrame);
+        }
+        let first = read_mate(inner, r1)?.ok_or(OrphanPairCodecError::MissingCurrent)?;
+        let second = if tag == FrameTag::PairFirst {
+            if !inner.advance()? {
+                return Err(OrphanPairCodecError::TruncatedUnit);
+            }
+            let physical = inner
+                .current_key()?
+                .ok_or(OrphanPairCodecError::MissingCurrent)?;
+            let (tag, second_key) = unpack(physical);
+            if tag != FrameTag::PairSecond {
+                return Err(OrphanPairCodecError::UnexpectedFrame);
+            }
+            if second_key != key {
+                return Err(OrphanPairCodecError::MismatchedKeys);
+            }
+            let mate = read_mate(inner, r2)?.ok_or(OrphanPairCodecError::MissingCurrent)?;
+            Some(mate)
+        } else {
+            self.spare_mate = r2;
+            None
+        };
+
+        let unit = ReadPair::with_optional_mate(first, second);
+        self.current = Some((unit, key));
+        self.ended = false;
+        Ok(true)
+    }
+
+    fn visit<T>(&self, visit: impl FnOnce(&Unit) -> T) -> Option<T> {
+        self.current.as_ref().map(|(unit, _)| visit(unit))
+    }
+
+    fn key(&self) -> Option<&K> {
+        self.current.as_ref().map(|(_, key)| key)
+    }
+
+    fn take(&mut self) -> Option<Unit> {
+        self.current.take().map(|(unit, _)| unit)
+    }
+}
 
 impl OrphanPairCodec<DryIceCodec> {
     pub(crate) fn with_record_key<K: RecordKey>(self) -> OrphanPairCodec<KeyedDryIceCodec<K>> {
@@ -265,45 +329,7 @@ impl<K: RecordKey> OrphanPairCodec<KeyedDryIceCodec<K>> {
 #[doc(hidden)]
 pub struct OrphanCursor<R> {
     inner: ReaderAdapter<R, RawAsciiCodec, RawQualityCodec, RawNameCodec, FrameTag>,
-    position: Position<Unit>,
-}
-
-impl<R: Read> OrphanCursor<R> {
-    fn take_current(&mut self) -> Result<SeqRecord, OrphanPairCodecError> {
-        self.inner
-            .take_owned()?
-            .ok_or(OrphanPairCodecError::MissingCurrent)
-    }
-
-    fn read_unit(&mut self) -> Result<Option<Unit>, OrphanPairCodecError> {
-        if !self.inner.advance()? {
-            return Ok(None);
-        }
-        let tag = self
-            .inner
-            .current_key()?
-            .ok_or(OrphanPairCodecError::MissingCurrent)?;
-        if tag == FrameTag::PairSecond {
-            return Err(OrphanPairCodecError::UnexpectedFrame);
-        }
-        let first = self.take_current()?;
-        let second = if tag == FrameTag::PairFirst {
-            if !self.inner.advance()? {
-                return Err(OrphanPairCodecError::TruncatedUnit);
-            }
-            let second_tag = self
-                .inner
-                .current_key()?
-                .ok_or(OrphanPairCodecError::MissingCurrent)?;
-            if second_tag != FrameTag::PairSecond {
-                return Err(OrphanPairCodecError::UnexpectedFrame);
-            }
-            Some(self.take_current()?)
-        } else {
-            None
-        };
-        Ok(Some(ReadPair::with_optional_mate(first, second)))
-    }
+    position: Position<()>,
 }
 
 impl<R: Read> CodecCursor for OrphanCursor<R> {
@@ -311,21 +337,14 @@ impl<R: Read> CodecCursor for OrphanCursor<R> {
     type Error = OrphanPairCodecError;
 
     fn advance(&mut self) -> Result<bool, Self::Error> {
-        if matches!(self.position, Position::Ended) {
-            return Ok(false);
-        }
-        self.position = Position::Ended;
-        let decoded = self.read_unit()?;
-        let advanced = decoded.is_some();
-        self.position = Position::decoded(decoded);
-        Ok(advanced)
+        self.position.advance(&mut self.inner, |tag| (tag, ()))
     }
 
     fn with_current<T>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> T,
     ) -> Result<Option<T>, Self::Error> {
-        Ok(self.position.current().map(visit))
+        Ok(self.position.visit(visit))
     }
 }
 
@@ -333,10 +352,7 @@ impl<R: Read> TakeOwned for OrphanCursor<R> {
     type Owned = Unit;
 
     fn take_owned(&mut self) -> Result<Option<Self::Owned>, Self::Error> {
-        let previous = mem::replace(&mut self.position, Position::Ended);
-        let (next_position, unit) = previous.into_owned();
-        self.position = next_position;
-        Ok(unit)
+        Ok(self.position.take())
     }
 }
 
@@ -344,49 +360,7 @@ impl<R: Read> TakeOwned for OrphanCursor<R> {
 #[doc(hidden)]
 pub struct OrphanKeyedCursor<R, K> {
     inner: ReaderAdapter<R, RawAsciiCodec, RawQualityCodec, RawNameCodec, FrameKey<K>>,
-    position: Position<(Unit, K)>,
-}
-
-impl<R: Read, K: RecordKey + Clone> OrphanKeyedCursor<R, K> {
-    fn take_current(&mut self) -> Result<SeqRecord, OrphanPairCodecError> {
-        self.inner
-            .take_owned()?
-            .ok_or(OrphanPairCodecError::MissingCurrent)
-    }
-
-    fn read_unit(&mut self) -> Result<Option<(Unit, K)>, OrphanPairCodecError> {
-        if !self.inner.advance()? {
-            return Ok(None);
-        }
-        let key = self
-            .inner
-            .current_key()?
-            .ok_or(OrphanPairCodecError::MissingCurrent)?;
-        if key.frame == FrameTag::PairSecond {
-            return Err(OrphanPairCodecError::UnexpectedFrame);
-        }
-        let first = self.take_current()?;
-        let second = if key.frame == FrameTag::PairFirst {
-            if !self.inner.advance()? {
-                return Err(OrphanPairCodecError::TruncatedUnit);
-            }
-            let second_key = self
-                .inner
-                .current_key()?
-                .ok_or(OrphanPairCodecError::MissingCurrent)?;
-            if second_key.frame != FrameTag::PairSecond {
-                return Err(OrphanPairCodecError::UnexpectedFrame);
-            }
-            if second_key.logical_key != key.logical_key {
-                return Err(OrphanPairCodecError::MismatchedKeys);
-            }
-            Some(self.take_current()?)
-        } else {
-            None
-        };
-        let unit = ReadPair::with_optional_mate(first, second);
-        Ok(Some((unit, key.logical_key)))
-    }
+    position: Position<K>,
 }
 
 impl<R: Read, K: RecordKey + Clone> CodecCursor for OrphanKeyedCursor<R, K> {
@@ -394,21 +368,15 @@ impl<R: Read, K: RecordKey + Clone> CodecCursor for OrphanKeyedCursor<R, K> {
     type Error = OrphanPairCodecError;
 
     fn advance(&mut self) -> Result<bool, Self::Error> {
-        if matches!(self.position, Position::Ended) {
-            return Ok(false);
-        }
-        self.position = Position::Ended;
-        let decoded = self.read_unit()?;
-        let advanced = decoded.is_some();
-        self.position = Position::decoded(decoded);
-        Ok(advanced)
+        self.position
+            .advance(&mut self.inner, |key| (key.frame, key.logical_key))
     }
 
     fn with_current<T>(
         &mut self,
         visit: impl FnOnce(&Self::Record) -> T,
     ) -> Result<Option<T>, Self::Error> {
-        Ok(self.position.current().map(|(unit, _)| visit(unit)))
+        Ok(self.position.visit(visit))
     }
 }
 
@@ -416,16 +384,13 @@ impl<R: Read, K: RecordKey + Clone> TakeOwned for OrphanKeyedCursor<R, K> {
     type Owned = Unit;
 
     fn take_owned(&mut self) -> Result<Option<Self::Owned>, Self::Error> {
-        let previous = mem::replace(&mut self.position, Position::Ended);
-        let (next_position, entry) = previous.into_owned();
-        self.position = next_position;
-        Ok(entry.map(|(unit, _)| unit))
+        Ok(self.position.take())
     }
 }
 
 impl<R: Read, K: RecordKey + Clone> KeyedCodecCursor<K> for OrphanKeyedCursor<R, K> {
     fn current_key(&self) -> Result<Option<K>, Self::Error> {
-        Ok(self.position.current().map(|(_, key)| key.clone()))
+        Ok(self.position.key().cloned())
     }
 }
 
@@ -438,7 +403,7 @@ impl Codec for OrphanPairCodec<DryIceCodec> {
         let inner = codec.cursor(source)?;
         Ok(OrphanCursor {
             inner,
-            position: Position::Ready,
+            position: Position::new(),
         })
     }
 }
@@ -452,7 +417,7 @@ impl<K: RecordKey + Clone> Codec for OrphanPairCodec<KeyedDryIceCodec<K>> {
         let inner = codec.cursor(source)?;
         Ok(OrphanKeyedCursor {
             inner,
-            position: Position::Ready,
+            position: Position::new(),
         })
     }
 }

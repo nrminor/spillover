@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(views, [checked]);
         let copied = SeqRecord::from_fasta_fields(checked.name(), checked.sequence());
         assert_eq!(copied.as_view(), checked);
-        assert_eq!(copied.bytes.as_ref(), b"r1ACGT");
+        assert_eq!(copied.bytes.as_slice(), b"r1ACGT");
     }
     struct CountedRecord {
         calls: std::cell::Cell<usize>,

@@ -376,11 +376,12 @@ impl<'a, S> SeqRecordView<'a, S> {
 
 /// An owned sequence record with all fields in one allocation.
 ///
-/// This is the primary item type for spillover-bio's sorter. It is owned
-/// by this crate to decouple the public API from dryice's semver.
+/// This crate owns the type to decouple the public API from dryice's semver.
+/// Records taken from a pair cursor can retain capacity from a larger read.
+/// [`GetSize`] includes this spare capacity.
 #[derive(Debug, Clone, PartialEq, Eq, GetSize)]
 pub struct SeqRecord<S = Unchecked> {
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     name_len: usize,
     sequence_len: usize,
     state: PhantomData<S>,
@@ -408,6 +409,11 @@ impl SeqRecord {
     #[must_use]
     pub fn from_slices(name: &[u8], sequence: &[u8], quality: &[u8]) -> Self {
         Self::copy_fields(name, sequence, quality)
+    }
+
+    pub(crate) fn refill(previous: Option<Self>, read: &(impl QualityPart + ?Sized)) -> Self {
+        let storage = previous.map_or_else(Vec::new, |record| record.bytes);
+        Self::copy_into(storage, read.name(), read.sequence(), read.quality())
     }
 
     /// Validate the captured fields for FASTA.
@@ -475,6 +481,10 @@ impl SeqRecord {
 
 impl<S> SeqRecord<S> {
     fn copy_fields(name: &[u8], sequence: &[u8], quality: &[u8]) -> Self {
+        Self::copy_into(Vec::new(), name, sequence, quality)
+    }
+
+    fn copy_into(mut bytes: Vec<u8>, name: &[u8], sequence: &[u8], quality: &[u8]) -> Self {
         let name_len = name.len();
         let sequence_len = sequence.len();
 
@@ -483,13 +493,15 @@ impl<S> SeqRecord<S> {
         #[allow(clippy::expect_used)]
         let total_len = checked_payload_len(0, name_len, sequence_len, quality.len())
             .expect("combined record field lengths must fit in usize");
-        let mut bytes = Vec::with_capacity(total_len);
+        // A small change in header length shouldn't double every open run's buffers.
+        bytes.clear();
+        bytes.reserve_exact(total_len);
         bytes.extend_from_slice(name);
         bytes.extend_from_slice(sequence);
         bytes.extend_from_slice(quality);
 
         Self {
-            bytes: bytes.into_boxed_slice(),
+            bytes,
             name_len,
             sequence_len,
             state: PhantomData,

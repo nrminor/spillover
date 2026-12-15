@@ -9,6 +9,7 @@ use std::{
 };
 
 use dryice::{DryIceError, RecordKey};
+use get_size2::GetSize;
 use spillover::{
     codec::{
         Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
@@ -22,6 +23,16 @@ use spillover_bio::{
     record::{ReadPair, SeqRecord},
 };
 
+fn unit_run<C: EncodeRun<Unit>>(codec: &C, units: &[Unit]) -> Result<Vec<u8>, C::Error> {
+    let mut bytes = Vec::new();
+    let mut writer = codec.writer(&mut bytes);
+    for item in units {
+        writer.write(item)?;
+    }
+    writer.finish()?;
+    Ok(bytes)
+}
+
 #[test]
 fn ordinary_mixed_units_round_trip_across_one_record_blocks() {
     for block in [1, 2, 3] {
@@ -32,12 +43,7 @@ fn ordinary_mixed_units_round_trip_across_one_record_blocks() {
             unit("pair-second", true).expect("pair"),
             unit("last", false).expect("single"),
         ];
-        let mut bytes = Vec::new();
-        let mut writer = EncodeRun::<Unit>::writer(&codec, &mut bytes);
-        for item in &units {
-            writer.write(item).expect("write");
-        }
-        CodecWriter::<Unit>::finish(writer).expect("finish");
+        let bytes = unit_run(&codec, &units).expect("write units");
         let mut cursor = codec.cursor(bytes.as_slice()).expect("cursor");
         assert!(cursor.take_owned().expect("before").is_none());
         for item in units {
@@ -49,6 +55,38 @@ fn ordinary_mixed_units_round_trip_across_one_record_blocks() {
         assert!(cursor.take_owned().expect("after end").is_none());
         assert!(!cursor.advance().expect("fused"));
     }
+}
+
+#[test]
+fn singleton_transfer_leaves_the_second_buffer_for_the_next_pair() {
+    let codec = DryIceCodec::new().with_block_records(1).orphan_pairs();
+    let large = SeqRecord::new([b'x'; 4096], b"GG", b"##");
+    let first = SeqRecord::new(b"first", b"A", b"!");
+    let pair = ReadPair::from_optional_mates(Some(first), Some(large)).expect("pair");
+    let single = unit("single", false).expect("singleton");
+    let last = unit("last", true).expect("pair");
+
+    let units = [pair, single, last];
+    let bytes = unit_run(&codec, &units).expect("write units");
+
+    let mate_storage = |item: &Unit| {
+        let mate = item.r2().as_ref().expect("second mate");
+        (mate.name().as_ptr(), mate.get_heap_size())
+    };
+    let mut cursor = codec.cursor(bytes.as_slice()).expect("open");
+    assert!(cursor.advance().expect("pair"));
+    let initial = cursor
+        .with_current(mate_storage)
+        .expect("visit")
+        .expect("pair");
+    assert!(cursor.advance().expect("singleton"));
+    assert_eq!(cursor.take_owned().expect("take").as_ref(), Some(&units[1]));
+    assert!(cursor.advance().expect("next pair"));
+    assert_eq!(
+        cursor.with_current(mate_storage).expect("visit"),
+        Some(initial)
+    );
+    assert_eq!(cursor.take_owned().expect("take").as_ref(), Some(&units[2]));
 }
 
 #[derive(Clone)]
@@ -84,8 +122,10 @@ fn keyed_mixed_units_preserve_supplied_keys_without_derivation() {
                 .with_block_records(block)
                 .with_record_key::<LogicalKey>(),
         );
+        let first = SeqRecord::new("longer read/1", "AACG", "####");
+        let second = SeqRecord::new("longer read/2", "CC", "!!");
         let units = [
-            unit("pair-first", true).expect("leading read"),
+            ReadPair::from_optional_mates(Some(first), Some(second)).expect("pair"),
             unit("single", false).expect("leading read"),
             unit("pair-second", true).expect("leading read"),
             unit("last", false).expect("leading read"),
@@ -103,6 +143,24 @@ fn keyed_mixed_units_preserve_supplied_keys_without_derivation() {
             writer.write_keyed(entry.borrowed()).expect("write");
         }
         KeyedCodecWriter::<Unit, LogicalKey>::finish(writer).expect("finish");
+
+        let mut borrowed = codec.keyed_cursor(bytes.as_slice()).expect("open");
+        let mut initial = None;
+        for (item, key) in units.iter().zip(keys) {
+            assert!(borrowed.advance().expect("advance borrowed"));
+            assert_eq!(borrowed.current_key().expect("current key"), Some(key));
+            let address = borrowed
+                .with_current(|read| {
+                    assert_eq!(read, item);
+                    read.r1().name().as_ptr()
+                })
+                .expect("visit")
+                .expect("positioned");
+            assert_eq!(address, *initial.get_or_insert(address));
+        }
+        assert!(!borrowed.advance().expect("end"));
+        assert_eq!(borrowed.current_key().expect("no stale key"), None);
+
         let mut cursor = codec.keyed_cursor(bytes.as_slice()).expect("open");
         assert_eq!(cursor.take_owned().expect("before first"), None);
         for (item, key) in units.iter().zip(keys) {

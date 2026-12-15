@@ -11,7 +11,7 @@ use spillover::{
     key::Keyed,
 };
 
-use super::{DryIceCodec, KeyedDryIceCodec, writer::WriterAdapter};
+use super::{DryIceCodec, KeyedDryIceCodec, reader::read_mate, writer::WriterAdapter};
 use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames consecutive dryice records as pairs. Block sizes count physical reads.
@@ -19,8 +19,10 @@ use crate::record::{QualityPart, ReadPair, SeqRecord};
 /// The layout is for temporary sort runs, not a versioned archival pair format.
 /// Keyed runs repeat the supplied pair key on both mates and check equality
 /// when reading. This checks framing, not biological pairing.
-/// Cursors eagerly retain both owned mates per open run in addition to the
-/// underlying block buffers. That retained storage is outside the active-window budget.
+/// Borrowed traversal reuses two mate buffers per open run. Each retains
+/// capacity for its largest read until transferred to owned output or
+/// released at end of run. These buffers and the underlying block storage
+/// are outside the active-window budget.
 #[derive(Clone, Copy)]
 pub struct PairCodec<C>(C);
 
@@ -81,13 +83,14 @@ pub struct PairCursor<C> {
 
 impl<C> CodecCursor for PairCursor<C>
 where
-    C: CodecCursor<Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
+    C: CodecCursor<Error = DryIceError>,
+    C::Record: QualityPart,
 {
     type Record = ReadPair<SeqRecord>;
     type Error = PairCodecError;
 
     fn advance(&mut self) -> Result<bool, Self::Error> {
-        self.current = None;
+        let previous = self.current.take();
         if self.ended {
             return Ok(false);
         }
@@ -96,17 +99,12 @@ where
         if !self.inner.advance()? {
             return Ok(false);
         }
-        let first = self
-            .inner
-            .take_owned()?
-            .ok_or(PairCodecError::MissingCurrent)?;
+        let (r1, r2) = previous.map(ReadPair::into_mates).unzip();
+        let first = read_mate(&mut self.inner, r1)?.ok_or(PairCodecError::MissingCurrent)?;
         if !self.inner.advance()? {
             return Err(PairCodecError::TruncatedPair);
         }
-        let second = self
-            .inner
-            .take_owned()?
-            .ok_or(PairCodecError::MissingCurrent)?;
+        let second = read_mate(&mut self.inner, r2)?.ok_or(PairCodecError::MissingCurrent)?;
         self.current = Some(ReadPair::from_mates(first, second));
         self.ended = false;
         Ok(true)
@@ -122,7 +120,8 @@ where
 
 impl<C> TakeOwned for PairCursor<C>
 where
-    C: CodecCursor<Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
+    C: CodecCursor<Error = DryIceError>,
+    C::Record: QualityPart,
 {
     type Owned = ReadPair<SeqRecord>;
 
@@ -135,22 +134,21 @@ where
 #[doc(hidden)]
 pub struct KeyedPairCursor<C, K> {
     inner: C,
-    current: Option<ReadPair<SeqRecord>>,
-    key: Option<K>,
+    current: Option<(ReadPair<SeqRecord>, K)>,
     ended: bool,
 }
 
 impl<C, K> CodecCursor for KeyedPairCursor<C, K>
 where
-    C: KeyedCodecCursor<K, Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
+    C: KeyedCodecCursor<K, Error = DryIceError>,
+    C::Record: QualityPart,
     K: PartialEq,
 {
     type Record = ReadPair<SeqRecord>;
     type Error = PairCodecError;
 
     fn advance(&mut self) -> Result<bool, Self::Error> {
-        self.current = None;
-        self.key = None;
+        let previous = self.current.take().map(|(pair, _)| pair);
         if self.ended {
             return Ok(false);
         }
@@ -162,10 +160,8 @@ where
             .inner
             .current_key()?
             .ok_or(PairCodecError::MissingCurrent)?;
-        let first = self
-            .inner
-            .take_owned()?
-            .ok_or(PairCodecError::MissingCurrent)?;
+        let (r1, r2) = previous.map(ReadPair::into_mates).unzip();
+        let first = read_mate(&mut self.inner, r1)?.ok_or(PairCodecError::MissingCurrent)?;
         if !self.inner.advance()? {
             return Err(PairCodecError::TruncatedPair);
         }
@@ -176,12 +172,9 @@ where
         if key != second_key {
             return Err(PairCodecError::MismatchedKeys);
         }
-        let second = self
-            .inner
-            .take_owned()?
-            .ok_or(PairCodecError::MissingCurrent)?;
-        self.current = Some(ReadPair::from_mates(first, second));
-        self.key = Some(key);
+        let second = read_mate(&mut self.inner, r2)?.ok_or(PairCodecError::MissingCurrent)?;
+        let pair = ReadPair::from_mates(first, second);
+        self.current = Some((pair, key));
         self.ended = false;
         Ok(true)
     }
@@ -190,30 +183,31 @@ where
         &mut self,
         visit: impl FnOnce(&Self::Record) -> T,
     ) -> Result<Option<T>, Self::Error> {
-        Ok(self.current.as_ref().map(visit))
+        Ok(self.current.as_ref().map(|(pair, _)| visit(pair)))
     }
 }
 
 impl<C, K> TakeOwned for KeyedPairCursor<C, K>
 where
-    C: KeyedCodecCursor<K, Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
+    C: KeyedCodecCursor<K, Error = DryIceError>,
+    C::Record: QualityPart,
     K: PartialEq,
 {
     type Owned = ReadPair<SeqRecord>;
 
     fn take_owned(&mut self) -> Result<Option<Self::Owned>, Self::Error> {
-        self.key = None;
-        Ok(self.current.take())
+        Ok(self.current.take().map(|(pair, _)| pair))
     }
 }
 
 impl<C, K> KeyedCodecCursor<K> for KeyedPairCursor<C, K>
 where
-    C: KeyedCodecCursor<K, Error = DryIceError> + TakeOwned<Owned = SeqRecord>,
+    C: KeyedCodecCursor<K, Error = DryIceError>,
+    C::Record: QualityPart,
     K: Clone + PartialEq,
 {
     fn current_key(&self) -> Result<Option<K>, Self::Error> {
-        Ok(self.key.clone())
+        Ok(self.current.as_ref().map(|(_, key)| key.clone()))
     }
 }
 
@@ -248,7 +242,6 @@ impl<
         Ok(KeyedPairCursor {
             inner,
             current: None,
-            key: None,
             ended: false,
         })
     }
@@ -409,14 +402,6 @@ mod tests {
         }
     }
 
-    impl TakeOwned for MissingKeyCursor {
-        type Owned = SeqRecord;
-
-        fn take_owned(&mut self) -> Result<Option<Self::Owned>, Self::Error> {
-            Ok(self.current.take())
-        }
-    }
-
     #[test]
     fn missing_inner_key_on_either_mate_is_terminal() {
         for missing_at in [1, 2] {
@@ -428,7 +413,6 @@ mod tests {
             let mut cursor = KeyedPairCursor {
                 inner,
                 current: None,
-                key: None,
                 ended: false,
             };
             assert!(matches!(

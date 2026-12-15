@@ -14,6 +14,19 @@ use crate::record::{
     HasQuality, NoQuality, QualityPart, SeqRecord, SeqRecordParts, Unchecked, dryice_view,
 };
 
+// Advancing the physical reader invalidates its view, even between mates.
+// Refill the slot left by the last borrowed visit, unless it was moved out.
+pub(super) fn read_mate<C>(
+    cursor: &mut C,
+    previous: Option<SeqRecord>,
+) -> Result<Option<SeqRecord>, DryIceError>
+where
+    C: CodecCursor<Error = DryIceError>,
+    C::Record: QualityPart,
+{
+    cursor.with_current(|read| SeqRecord::refill(previous, read))
+}
+
 /// Read-only access to the current record in native dryice decoding storage.
 ///
 /// Cursors lend this facade through [`CodecCursor::with_current`]. It exposes

@@ -10,6 +10,7 @@ use std::{
 };
 
 use dryice::{DryIceError, RecordKey};
+use get_size2::GetSize;
 use spillover::{
     codec::{
         Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
@@ -182,16 +183,21 @@ fn pair(name: &[u8]) -> ReadPair<SeqRecord> {
     ReadPair::from_mates(first, second)
 }
 
+fn pair_run<C: EncodeRun<R>, R>(codec: &C, pairs: &[R]) -> Result<Vec<u8>, C::Error> {
+    let mut bytes = Vec::new();
+    let mut writer = codec.writer(&mut bytes);
+    for pair in pairs {
+        writer.write(pair)?;
+    }
+    writer.finish()?;
+    Ok(bytes)
+}
+
 #[test]
 fn ordinary_roundtrip_crosses_odd_blocks() {
     let codec = PairCodec::new(DryIceCodec::new().with_block_records(3));
     let pairs = [pair(b"a"), pair(b"b"), pair(b"c")];
-    let mut bytes = Vec::new();
-    let mut writer = EncodeRun::<ReadPair<SeqRecord>>::writer(&codec, &mut bytes);
-    for pair in &pairs {
-        writer.write(pair).expect("write pair");
-    }
-    CodecWriter::<ReadPair<SeqRecord>>::finish(writer).expect("finish writer");
+    let bytes = pair_run(&codec, &pairs).expect("write pairs");
     let mut cursor = codec.cursor(bytes.as_slice()).expect("open cursor");
     for expected in &pairs {
         assert!(cursor.advance().expect("advance cursor"));
@@ -210,6 +216,32 @@ fn ordinary_roundtrip_crosses_odd_blocks() {
         assert_eq!(actual.r2(), expected.r2());
     }
     assert!(!cursor.advance().expect("advance cursor"));
+}
+
+#[test]
+fn borrowed_pair_reuses_both_buffers_and_owned_extraction_transfers_them() {
+    let codec = DryIceCodec::new().with_block_records(1).pairs();
+    let large = pair(&[b'x'; 4096]);
+    let small = pair(b"short");
+    let pairs = [large, small, pair(b"next")];
+    let bytes = pair_run(&codec, &pairs).expect("write pairs");
+
+    let storage = |item: &ReadPair<SeqRecord>| {
+        let first = item.r1().name().as_ptr();
+        let second = item.r2().name().as_ptr();
+        (first, second, item.get_heap_size())
+    };
+    let mut cursor = codec.cursor(bytes.as_slice()).expect("open");
+    assert!(cursor.advance().expect("large pair"));
+    let initial = cursor.with_current(storage).expect("visit").expect("pair");
+    assert!(cursor.advance().expect("small pair"));
+    assert_eq!(cursor.with_current(storage).expect("visit"), Some(initial));
+
+    let owned = cursor.take_owned().expect("take").expect("pair");
+    assert_eq!(storage(&owned), initial);
+    assert_eq!(cursor.with_current(storage).expect("consumed"), None);
+    assert!(cursor.advance().expect("next pair"));
+    assert_eq!(owned, pairs[1]);
 }
 
 #[test]
