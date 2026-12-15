@@ -1030,6 +1030,36 @@ impl TryFrom<SeqRecord> for dryice::SeqRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{InMemoryBuilder, sort::AdmissionError};
+
+    #[test]
+    fn memory_validation_precedes_reservation_and_storage_failure_is_recoverable() {
+        let mut arena = SeqRecordArena::new();
+        let mut sorter = InMemoryBuilder::new()
+            .sort_by_name()
+            .arena(&mut arena)
+            .fasta()
+            .build();
+
+        FAIL_METADATA_RESERVATION.set(true);
+        let empty = SeqRecordView::from_sequence(b"bad", b"");
+        let rejection = sorter.push(&empty);
+        assert!(matches!(
+            rejection,
+            Err(AdmissionError::Validation(ValidationError::Empty))
+        ));
+
+        let valid = SeqRecordView::from_sequence(b"ok", b"M");
+        let failure = sorter.push(&valid);
+        assert!(matches!(
+            failure,
+            Err(AdmissionError::Core(BufferError::CapacityOverflow))
+        ));
+        sorter.push(&valid).expect("retry");
+        let mut output = sorter.finish();
+        assert_eq!(output.next().expect("record").expect("view").name(), b"ok");
+        assert!(output.next().is_none());
+    }
 
     #[test]
     fn typed_window_reuses_both_allocations_and_resets_metadata() {

@@ -48,6 +48,49 @@
 //! assert_eq!(owned[0].name(), b"a");
 //! ```
 //!
+//! With an arena, select `fasta()` or `checked_fastq()` before `build()`
+//! to admit raw inputs once. `push_checked` skips admission for an already
+//! checked view in the same state. A custom admission hook replaces the
+//! default; there is no independent transport check in memory.
+//!
+//! ```
+//! use spillover_bio::{InMemoryBuilder, SeqRecordArena, SeqRecordView};
+//!
+//! let mut arena = SeqRecordArena::new();
+//! let mut batch = InMemoryBuilder::new()
+//!     .arena(&mut arena)
+//!     .fasta()
+//!     .sort_by_exact_sequence()
+//!     .build();
+//! let row = SeqRecordView::from_sequence(b"protein", b"MK*");
+//! batch.push(&row)?;
+//! let checked = row.try_into_fasta()?;
+//! batch.push_checked(checked)?;
+//! let mut output = batch.finish();
+//! let first = output.next().ok_or("missing row")??;
+//! assert_eq!(first.sequence(), b"MK*");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Checked FASTA views have no quality field:
+//!
+//! ```compile_fail,E0599
+//! use spillover_bio::{InMemoryBuilder, SeqRecordArena};
+//! let mut arena = SeqRecordArena::new();
+//! let _ = InMemoryBuilder::new().arena(&mut arena).fasta()
+//!     .sort_by_sequence_and_quality().build();
+//! ```
+//!
+//! Format evidence is not interchangeable:
+//!
+//! ```compile_fail,E0308
+//! use spillover_bio::{InMemoryBuilder, SeqRecordArena, SeqRecordView};
+//! let mut arena = SeqRecordArena::new();
+//! let mut batch = InMemoryBuilder::new().arena(&mut arena).fasta().sort_by_name().build();
+//! let read = SeqRecordView::new(b"r", b"A", b"!").try_into_fastq().unwrap();
+//! batch.push_checked(read).unwrap();
+//! ```
+//!
 //! Arena output yields views into the arena. Dropping output does not release
 //! borrows held by views that escaped it:
 //!
@@ -118,7 +161,7 @@
 //! let sorter = Builder::new().sort_by_name().merge_config(MergeConfig::default()).build_from(records);
 //! ```
 
-use super::builder::{ArenaStorage, OwnedStorage};
+use super::builder::{AdmissionError, ArenaStorage, Checked, OwnedStorage};
 use crate::sort::{
     FieldDedup, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, LONG_READ_ORDER, LengthOrder,
     NAME_ORDER, NameOrder, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER,
@@ -127,14 +170,15 @@ use crate::sort::{
 };
 use crate::{
     radix::RadixThenRefine,
-    record::{SeqRecordArena, SeqRecordView, Window},
+    record::{HasQuality, NoQuality, SeqRecordArena, SeqRecordView, Window, checked},
 };
 use spillover::{
     chunk::{ChunkSorter, Sequential},
     compare::Compare,
     dedup::{AdjacentDeduplicator, NoDedup},
-    sorter::in_memory as core,
+    sorter::{BufferError, in_memory as core},
 };
+use std::marker::PhantomData;
 
 /// Configure a memory-only sorter or sort an existing collection.
 pub struct Builder<O = (), D = NoDedup, CS = Sequential, S = OwnedStorage> {
@@ -387,7 +431,7 @@ impl<O, D, CS> Builder<O, D, CS> {
     /// Select caller-owned arena storage, clearing it when the sorter is built.
     #[must_use]
     pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<O, D, CS, ArenaStorage<'_>> {
-        let storage = ArenaStorage(arena);
+        let storage = ArenaStorage(arena, PhantomData);
         Builder {
             core: self.core,
             storage,
@@ -406,5 +450,74 @@ where
     pub fn build(self) -> core::Sorter<&'a mut Window, O, D, CS> {
         let window = Window::borrow(self.storage.0);
         self.core.build_in(window)
+    }
+}
+
+impl<'a, O, D, CS> Builder<O, D, CS, ArenaStorage<'a>> {
+    /// Admit FASTA records and yield checked views without a quality field.
+    #[must_use]
+    pub fn fasta(self) -> Builder<O, D, CS, ArenaStorage<'a, NoQuality>> {
+        let storage = ArenaStorage(self.storage.0, PhantomData);
+        Builder {
+            core: self.core,
+            storage,
+        }
+    }
+
+    /// Admit FASTQ records and yield checked views with a quality field.
+    #[must_use]
+    pub fn checked_fastq(self) -> Builder<O, D, CS, ArenaStorage<'a, HasQuality>> {
+        let storage = ArenaStorage(self.storage.0, PhantomData);
+        Builder {
+            core: self.core,
+            storage,
+        }
+    }
+}
+
+impl<'a, O, D, CS, T: checked::State> Builder<O, D, CS, ArenaStorage<'a, T>>
+where
+    O: Compare<SeqRecordView<'a, T>>,
+    CS: ChunkSorter<SeqRecordView<'a, T>, O>,
+    D: AdjacentDeduplicator<SeqRecordView<'a, T>>,
+{
+    /// Begin checked ingestion, clearing the arena and retaining its capacity.
+    #[must_use]
+    pub fn build(self) -> Checked<core::Sorter<&'a mut Window<T>, O, D, CS>> {
+        let window = Window::borrow(self.storage.0);
+        let sorter = self.core.build_in(window);
+        Checked(sorter)
+    }
+}
+
+impl<'a, O, D, CS, T: checked::State> Checked<core::Sorter<&'a mut Window<T>, O, D, CS>>
+where
+    O: Compare<SeqRecordView<'a, T>>,
+    CS: ChunkSorter<SeqRecordView<'a, T>, O>,
+{
+    /// Capture and admit raw fields before copying them into storage.
+    ///
+    /// # Errors
+    /// Returns the input's validation error or a storage error.
+    pub fn push<R: checked::AdmitAs<T> + ?Sized>(
+        &mut self,
+        input: &R,
+    ) -> Result<(), AdmissionError<R::Error, BufferError>> {
+        let snapshot = input.admit().map_err(AdmissionError::Validation)?;
+        self.push_checked(snapshot).map_err(AdmissionError::Core)
+    }
+
+    /// Copy matching checked fields without validating them again.
+    ///
+    /// # Errors
+    /// Returns a storage error if the insertion fails.
+    pub fn push_checked(&mut self, snapshot: SeqRecordView<'_, T>) -> Result<(), BufferError> {
+        self.0.push(&snapshot)
+    }
+
+    /// Sort in memory and yield views borrowing the arena.
+    #[must_use]
+    pub fn finish(self) -> core::Output<std::vec::IntoIter<SeqRecordView<'a, T>>, D> {
+        self.0.finish()
     }
 }

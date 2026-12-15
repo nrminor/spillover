@@ -114,7 +114,10 @@ type KeyedOwned<C> = <KeyedCursor<C> as TakeOwned>::Owned;
 /// Use owned input records.
 pub struct OwnedStorage;
 /// Use caller-owned single-read arena storage.
-pub struct ArenaStorage<'a>(pub(super) &'a mut SeqRecordArena);
+pub struct ArenaStorage<'a, T = Unchecked>(
+    pub(super) &'a mut SeqRecordArena,
+    pub(super) PhantomData<T>,
+);
 /// Configure an external sorter over sequencing records.
 ///
 /// Select an order with [`Self::sort_by`] for stored-key merging, or
@@ -266,7 +269,7 @@ impl<B, M> Builder<B, OwnedStorage, M> {
     pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<B, ArenaStorage<'_>, M> {
         Builder {
             core: self.core,
-            storage: ArenaStorage(arena),
+            storage: ArenaStorage(arena, PhantomData),
             mode: PhantomData,
         }
     }
@@ -936,17 +939,17 @@ type SpillFailure = PushError<BufferError, MergeError<DryIceError>>;
 /// assert_eq!(first.name(), b"short");
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub struct Checked<T>(T);
+pub struct Checked<T>(pub(super) T);
 
 /// Admission can fail on input-specific checks, storage, or spill.
 #[derive(Debug)]
-pub enum AdmissionError<E> {
+pub enum AdmissionError<E, C = SpillFailure> {
     /// The application rejected the captured fields.
     Validation(E),
     /// The sorter failed to stage or spill the accepted record.
-    Core(SpillFailure),
+    Core(C),
 }
-impl<E: std::fmt::Display> std::fmt::Display for AdmissionError<E> {
+impl<E: std::fmt::Display, C: std::fmt::Display> std::fmt::Display for AdmissionError<E, C> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Validation(error) => write!(formatter, "record rejected: {error}"),
@@ -954,7 +957,9 @@ impl<E: std::fmt::Display> std::fmt::Display for AdmissionError<E> {
         }
     }
 }
-impl<E: std::error::Error + 'static> std::error::Error for AdmissionError<E> {
+impl<E: std::error::Error + 'static, C: std::error::Error + 'static> std::error::Error
+    for AdmissionError<E, C>
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Validation(error) => Some(error),

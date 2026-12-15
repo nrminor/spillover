@@ -43,6 +43,13 @@ bytes and reuses its allocations; external `finish()` releases the arena before
 output is consumed. Without an arena, check owned records with `try_into_fasta()`
 or `try_into_fastq()` before pushing them by value.
 
+To check inputs without a codec, use
+`InMemoryBuilder::new().sort_by_sequence().arena(&mut arena).fasta().build()`
+or select `.checked_fastq()` instead. A bare arena remains unchecked. In-memory
+`finish()` is infallible and yields borrowed views. The arena cannot be reused
+until those views are no longer live. Custom admission is final here: there
+is no transport check. Collection sorting infers the record type directly.
+
 ## Ordering and migration from Bio 1
 
 | Sequence only | Sequence, then quality bytes | Chunk order |

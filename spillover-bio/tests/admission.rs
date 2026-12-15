@@ -10,6 +10,7 @@ use spillover_bio::{
     AdmitRecord, Builder, DryIceCodec, HasQuality, InMemoryBuilder, NoQuality, QualityPart,
     SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView, ValidationError,
     codec::FastaCodec,
+    radix::RadixThenRefine,
     sort::{
         AdmissionError, CompatibleWith, ILLUMINA_ORDER, LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER,
         PAIRED_END_ORDER, Reverse,
@@ -911,4 +912,96 @@ fn fasta_encodings_survive_intermediate_merges_without_quality() {
     names!(fasta);
     names!(fasta.two_bit_exact());
     names!(fasta.two_bit_lossy_n());
+}
+
+#[test]
+fn memory_fasta_admission_validates_once_then_reuses_the_arena_for_fastq() {
+    let mut arena = SeqRecordArena::new();
+    let captures = Cell::new(0);
+    let checks = Cell::new(0);
+    let row = Row {
+        header: b"mixed case protein",
+        bases: b"mK*",
+        captures: &captures,
+        checks: &checks,
+    };
+
+    let mut proteins = InMemoryBuilder::new()
+        .sort_by_exact_sequence()
+        .arena(&mut arena)
+        .fasta()
+        .dedup_by_sequence()
+        .build();
+
+    let invalid = SeqRecordView::new(b"q", b"A", b"!");
+    let rejection = proteins.push(&invalid);
+    assert!(matches!(
+        rejection,
+        Err(AdmissionError::Validation(
+            ValidationError::UnexpectedQuality
+        ))
+    ));
+
+    proteins.push(&row).expect("admit raw");
+    let checked = SeqRecordView::admit_fasta(&row).expect("check once");
+    proteins.push_checked(checked).expect("do not replay");
+    assert_eq!((captures.get(), checks.get()), (2, 2));
+
+    let mut output = proteins.finish();
+    let view: SeqRecordView<'_, NoQuality> = output.next().expect("first").expect("read");
+    assert_eq!(view.name(), b"mixed case protein");
+    assert_eq!(view.sequence(), b"mK*");
+    assert!(output.next().is_none());
+
+    let mut reads = InMemoryBuilder::new()
+        .arena(&mut arena)
+        .checked_fastq()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
+        .dedup_by_sequence_and_quality()
+        .build();
+
+    let bad = SeqRecordView::new(b"short", b"AC", b"!");
+    let rejection = reads.push(&bad);
+    assert!(matches!(
+        rejection,
+        Err(AdmissionError::Validation(ValidationError::Length))
+    ));
+
+    let good = invalid.try_into_fastq().expect("valid FASTQ");
+    reads.push_checked(good).expect("already checked");
+    for quality in [b"I", b"!", b"#"].into_iter().cycle().take(192) {
+        let raw = SeqRecordView::new(b"fastq", b"A", quality);
+        reads.push(&raw).expect("stage FASTQ");
+    }
+
+    let mut output = reads.finish();
+    let first: SeqRecordView<'_, HasQuality> = output.next().expect("first").expect("read");
+    assert_eq!(first.quality(), b"!");
+    let mut scores = Vec::new();
+    output
+        .items()
+        .try_for_each(|record| {
+            scores.extend_from_slice(record.quality());
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .expect("visit remaining");
+    assert_eq!(scores, b"#I");
+}
+
+#[test]
+fn memory_checked_hook_replaces_defaults_without_a_transport_check() {
+    let mut arena = SeqRecordArena::new();
+    let mut sorter = InMemoryBuilder::new()
+        .sort_by_name()
+        .arena(&mut arena)
+        .fasta()
+        .build();
+    sorter
+        .push(&BadHook)
+        .expect("override permits empty sequence");
+    let mut output = sorter.finish();
+    let empty = output.next().expect("admitted").expect("view");
+    assert!(empty.sequence().is_empty());
+    assert!(output.next().is_none());
 }
