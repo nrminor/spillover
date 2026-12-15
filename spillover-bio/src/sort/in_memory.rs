@@ -161,12 +161,12 @@
 //! let sorter = Builder::new().sort_by_name().merge_config(MergeConfig::default()).build_from(records);
 //! ```
 
-use super::builder::{AdmissionError, ArenaStorage, Checked, OwnedStorage};
-use crate::sort::{
+use super::{
     FieldDedup, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, LONG_READ_ORDER, LengthOrder,
     NAME_ORDER, NameOrder, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER,
     PairNameOrder, PairSequenceExactOrder, PairSequenceOrder, RecordDedup, SequenceOrder,
     ThenQuality, UnkeyedSequenceOrder,
+    builder::{AdmissionError, ArenaStorage, Checked, OwnedStorage},
 };
 use crate::{
     radix::RadixThenRefine,

@@ -3,13 +3,15 @@
 use std::io::{Read, Write};
 
 use dryice::{DryIceError, NameCodec, QualityCodec, RecordKey, SequenceCodec, WithQuality};
-use spillover::codec::{
-    Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
-    KeyedCodecWriter, TakeOwned,
+use spillover::{
+    codec::{
+        Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
+        KeyedCodecWriter, TakeOwned,
+    },
+    key::Keyed,
 };
-use spillover::key::Keyed;
 
-use super::{DryIceCodec, KeyedDryIceCodec, WriterAdapter};
+use super::{DryIceCodec, KeyedDryIceCodec, writer::WriterAdapter};
 use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames consecutive dryice records as pairs. Block sizes count physical reads.

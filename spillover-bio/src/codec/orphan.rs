@@ -16,7 +16,7 @@ use spillover::{
     key::Keyed,
 };
 
-use super::{DryIceCodec, KeyedDryIceCodec, ReaderAdapter, WriterAdapter};
+use super::{DryIceCodec, KeyedDryIceCodec, reader::ReaderAdapter, writer::WriterAdapter};
 use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames nonempty pairs and single reads over raw `DryIce` temporary runs.

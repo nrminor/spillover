@@ -14,6 +14,11 @@
 //! them with pair framing: the adapters encode and decode both mates together.
 //! Stateful writers and cursors are created by the merge engine as needed.
 //!
+//! If your code named a Bio 1 cursor or writer directly, use the codec's
+//! associated type instead. For example, `<DryIceCodec as spillover::codec::Codec>::Cursor<R>`
+//! names the default reader. This also works for pair codecs without naming
+//! their framing adapters.
+//!
 //! Codec extensions use `DryIce` 0.5 types. Custom quality codecs declare
 //! `type Retention = dryice::WithQuality` when retaining qualities. Decoded records
 //! always expose [`SeqRecordParts`](crate::record::SeqRecordParts); only
@@ -28,7 +33,6 @@
 
 use std::marker::PhantomData;
 
-pub use dryice::Compression;
 use dryice::{
     BlockSizePolicy, OmittedQualityCodec, QualityCodec, RawAsciiCodec, RawNameCodec,
     RawQualityCodec, RecordKey, WithQuality,
@@ -44,12 +48,10 @@ mod retention;
 mod tests;
 mod writer;
 
+pub use dryice::Compression;
 pub use orphan::{OrphanPairCodec, OrphanPairCodecError};
-pub use pair::{
-    KeyedPairCursor, KeyedPairWriter, PairCodec, PairCodecError, PairCursor, PairWriter,
-};
-pub use reader::{DecodedRecord, ReaderAdapter};
-pub use writer::WriterAdapter;
+pub use pair::{PairCodec, PairCodecError};
+pub use reader::DecodedRecord;
 
 /// Compile-time marker for dryice codec type parameters.
 /// Uses the fn pointer pattern so the params don't impose

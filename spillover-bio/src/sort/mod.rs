@@ -32,7 +32,7 @@ mod sink;
 mod tests;
 
 pub use builder::{AdmissionError, Builder, Checked, CompatibleWith};
-pub use dedup::{FieldDedup, RecordDedup, RecordRepresentative, SortedRecordStream};
+pub use dedup::{FieldDedup, RecordDedup, SortedRecordStream};
 pub use pair::{
     ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_250_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER,
     ILLUMINA_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER, ORPHAN_PAIR_NAME_ORDER,

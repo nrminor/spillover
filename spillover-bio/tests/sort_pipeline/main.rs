@@ -39,17 +39,11 @@ use spillover_bio::{
 };
 use thiserror::Error;
 
-#[path = "sort_pipeline/arena.rs"]
 mod arena;
-#[path = "sort_pipeline/builder.rs"]
 mod builder;
-#[path = "sort_pipeline/core_protocol.rs"]
 mod core_protocol;
-#[path = "sort_pipeline/output.rs"]
 mod output;
-#[path = "sort_pipeline/proptests.rs"]
 mod proptests;
-#[path = "sort_pipeline/sorting.rs"]
 mod sorting;
 
 struct ComparisonSort;

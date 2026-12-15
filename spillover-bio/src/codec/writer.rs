@@ -38,19 +38,12 @@ impl<W: Write, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K, T>
     pub(super) fn finish(self) -> Result<(), DryIceError> {
         self.0?.finish().map(|_| ())
     }
-}
 
-impl<
-    W: Write,
-    S: SequenceCodec,
-    Q: QualityCodec<Retention = T::Retention>,
-    N: NameCodec,
-    K: RecordKey,
-    T: RunState,
-> WriterAdapter<W, S, Q, N, K, T>
-{
     pub(super) fn write_record_with_key<R>(&mut self, item: &R, key: &K) -> Result<(), DryIceError>
     where
+        K: RecordKey,
+        T: RunState,
+        Q: QualityCodec<Retention = T::Retention>,
         R: ?Sized + Input<T>,
     {
         self.write_with(|writer| {

@@ -74,7 +74,7 @@ pub struct ReaderAdapter<R, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K, 
     state: T,
 }
 
-impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K, T: RunState>
+impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K, T: Default>
     ReaderAdapter<R, S, Q, N, K, T>
 {
     fn open(

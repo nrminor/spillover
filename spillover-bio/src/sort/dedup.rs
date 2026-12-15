@@ -75,6 +75,9 @@ impl<R: SeqRecordParts + ?Sized> AdjacentDeduplicator<R> for FieldDedup {
 /// This stateful algorithm is not `Copy`. Its retained packed record reuses
 /// allocated capacity when later accepted records replace it. The retained
 /// output history is outside the modeled initial-spill memory budget.
+///
+/// Where Bio 1 exposed `RecordRepresentative` by name, use
+/// `<RecordDedup as AdjacentDeduplicator<R>>::Representative` for record type `R`.
 #[derive(Debug)]
 pub struct RecordDedup {
     mode: RecordDedupMode,

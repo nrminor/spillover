@@ -22,9 +22,11 @@ pub mod in_memory;
 #[cfg(test)]
 mod tests;
 
-pub use crate::error::BufferError;
-pub use crate::merge_mode::{Keyed, Unkeyed};
-pub use crate::sorted::{Sorted, SortedItems, VisitSortedItems};
+pub use crate::{
+    error::BufferError,
+    merge_mode::{Keyed, Unkeyed},
+    sorted::{Sorted, SortedItems, VisitSortedItems},
+};
 pub use builder::{
     Builder, ByteLimit, CountBased, FromInputs, HasCodec, HasFlushStrategy, HasKeyedCodec,
     HasOrder, HasSortKey, ItemLimit, NeedsCodec, NeedsFlushStrategy, NeedsLimit, NeedsOrder,

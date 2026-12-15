@@ -69,7 +69,10 @@
 !/spillover-bio/src
 !/spillover-bio/src/lib.rs
 !/spillover-bio/src/error.rs
-!/spillover-bio/src/record.rs
+!/spillover-bio/src/record
+!/spillover-bio/src/record/mod.rs
+!/spillover-bio/src/record/arena.rs
+!/spillover-bio/src/record/tests.rs
 !/spillover-bio/src/key.rs
 !/spillover-bio/src/codec
 !/spillover-bio/src/codec/mod.rs
@@ -93,8 +96,8 @@
 !/spillover-bio/tests/compression.rs
 !/spillover-bio/tests/dryice_codec.rs
 !/spillover-bio/tests/sort_ordering.rs
-!/spillover-bio/tests/sort_pipeline.rs
 !/spillover-bio/tests/sort_pipeline
+!/spillover-bio/tests/sort_pipeline/main.rs
 !/spillover-bio/tests/sort_pipeline/core_protocol.rs
 !/spillover-bio/tests/sort_pipeline/arena.rs
 !/spillover-bio/tests/sort_pipeline/builder.rs

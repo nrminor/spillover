@@ -1,22 +1,28 @@
 //! Exercise paired-read codec round trips and failure handling.
 
-use std::cell::Cell;
-use std::cmp::Ordering;
-use std::error::Error;
-use std::io::{self, Read, Write};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::{
+    cell::Cell,
+    cmp::Ordering,
+    error::Error,
+    io::{self, Read, Write},
+    rc::Rc,
+    sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+};
 
 use dryice::{DryIceError, RecordKey};
-use spillover::codec::{
-    Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
-    KeyedCodecWriter, TakeOwned,
+use spillover::{
+    codec::{
+        Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
+        KeyedCodecWriter, TakeOwned,
+    },
+    key::{DeriveKey, Keyed, KeyedOrder},
 };
-use spillover::key::{DeriveKey, Keyed, KeyedOrder};
-use spillover_bio::codec::{DryIceCodec, PairCodec, PairCodecError};
-use spillover_bio::key::PackedSequenceKey;
-use spillover_bio::record::{ReadPair, SeqRecord, SeqRecordParts};
-use spillover_bio::sort::SequenceOrder;
+use spillover_bio::{
+    codec::{DryIceCodec, PairCodec, PairCodecError},
+    key::PackedSequenceKey,
+    record::{ReadPair, SeqRecord, SeqRecordParts},
+    sort::SequenceOrder,
+};
 
 struct SuppliedOrder(Cell<Option<usize>>);
 

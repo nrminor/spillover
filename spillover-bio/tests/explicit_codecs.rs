@@ -319,22 +319,22 @@ fn all_arena_bridges_accept_orders_without_owned_input_capabilities() {
 mod facade {
     //! Regression coverage for Bio facade defaults, codec compatibility, and storage.
 
-    use dryice::{Bytes8Key, TwoBitExactCodec};
-    use dryice::{NameCodec, QualityCodec, SequenceCodec};
+    use std::{cmp::Ordering, io::Read};
+
+    use dryice::{Bytes8Key, NameCodec, QualityCodec, SequenceCodec, TwoBitExactCodec};
     use spillover::{
         compare::Compare,
         key::{DeriveKey, KeyedOrder},
     };
-    use spillover_bio::codec::PairCodec;
     use spillover_bio::{
         Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts,
+        SeqRecordView,
+        codec::{DecodedRecord, PairCodec},
         sort::{
             CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, LENGTH_ORDER, NAME_ORDER,
             ORPHAN_PAIR_NAME_ORDER, Reverse,
         },
     };
-    use spillover_bio::{SeqRecordView, codec::DecodedRecord};
-    use std::{cmp::Ordering, io::Read};
 
     struct FirstLength;
     impl<R: SeqRecordParts> Compare<ReadPair<R>> for FirstLength {

@@ -36,8 +36,10 @@ use crate::{key::PackedSequenceKey, record::SeqRecordParts};
 /// comparators.
 ///
 /// ```compile_fail
-/// use spillover_bio::{InMemoryBuilder, SeqRecord, radix::RadixThenRefine};
-/// use spillover_bio::sort::{ILLUMINA_ORDER, Reverse};
+/// use spillover_bio::{
+///     InMemoryBuilder, SeqRecord, radix::RadixThenRefine,
+///     sort::{ILLUMINA_ORDER, Reverse},
+/// };
 /// let mut rows: Vec<SeqRecord> = Vec::new();
 /// let algorithm: RadixThenRefine<38> = RadixThenRefine;
 /// InMemoryBuilder::new().sort_by(Reverse(ILLUMINA_ORDER))
@@ -204,12 +206,13 @@ impl<const N: usize> RadixThenRefine<N> {
 
 #[cfg(test)]
 mod tests {
+    use spillover::{chunk::ChunkSorter, compare::Compare};
+
     use super::*;
-    use crate::record::SeqRecord;
-    use crate::sort::{ILLUMINA_ORDER, SequenceOrder};
-    use crate::{Builder, DryIceCodec, InMemoryBuilder, SeqRecordArena};
-    use spillover::chunk::ChunkSorter;
-    use spillover::compare::Compare;
+    use crate::{
+        Builder, DryIceCodec, InMemoryBuilder, SeqRecord, SeqRecordArena,
+        sort::{ILLUMINA_ORDER, SequenceOrder},
+    };
 
     #[test]
     fn count_actual_radix_partitions() {

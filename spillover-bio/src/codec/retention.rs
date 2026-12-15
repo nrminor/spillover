@@ -6,7 +6,7 @@ use crate::record::{
 };
 
 /// Tie the record to its transport requirements.
-pub trait RunState: Default {
+pub(super) trait RunState: Default {
     type Retention: QualityPresence;
 
     fn check_read(
@@ -36,7 +36,7 @@ impl RunState for NoQuality {
 }
 
 /// Borrow the fields that this run can encode.
-pub trait Input<T: RunState> {
+pub(super) trait Input<T: RunState> {
     fn run_view(&self) -> Result<dryice::SeqRecordView<'_, T::Retention>, DryIceError>;
 }
 
@@ -77,7 +77,7 @@ impl Input<NoQuality> for SeqRecordView<'_, NoQuality> {
 }
 
 /// Materialize a positioned record in its configured output state.
-pub trait Materialize<T> {
+pub(super) trait Materialize<T> {
     fn materialize(&self) -> SeqRecord<T>;
 }
 
