@@ -16,6 +16,7 @@
 
 !/.mise
 !/.mise/tasks
+!/.mise/tasks/changelog
 !/.mise/tasks/clone-refs
 
 !/.agents

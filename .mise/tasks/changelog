@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+#MISE description="Preview release notes for a crate tag, e.g. spillover-bio-v2.0.0"
+#USAGE arg "<tag>" help="Crate name and version, separated by -v"
+
+set -euo pipefail
+
+tag=${usage_tag:?}
+crate=$(cargo metadata --locked --offline --no-deps --format-version 1 |
+    jq -er --arg tag "$tag" '.packages[] | select(.name + "-v" + .version == $tag) | .name') || {
+    echo "Expected a tag matching a workspace crate and version, got $tag" >&2
+    exit 1
+}
+
+# Find the boundary before filtering paths: the tagged commit can touch only
+# release tooling. Both crates shared v1.1.0 before their versions diverged.
+previous=$(git-cliff --offline --use-branch-tags --context \
+    --tag-pattern "^(v1\.1\.0|${crate}-v[0-9]+\.[0-9]+\.[0-9]+)$" |
+    jq -er --arg tag "$tag" 'first(.[].version | select(. and . != $tag))') || {
+    echo "No previous release found for $crate; check that tags and history are available" >&2
+    exit 1
+}
+
+if [[ "$tag" == "$crate-$previous" ]]; then
+    echo "$crate already shipped in the shared $previous release" >&2
+    exit 1
+fi
+
+git-cliff --offline --strip header --tag-pattern '^$' --tag "$tag" \
+    --include-path "$crate/**" -- "$previous..HEAD"
+printf '\n'

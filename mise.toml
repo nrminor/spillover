@@ -8,6 +8,7 @@ mr-boxington = "1.30.0"
 "github:nextest-rs/nextest" = { version = "0.9", version_prefix = "cargo-nextest-" }
 "aqua:boyter/scc" = "3"
 git-cliff = "2"
+jq = "1.8.2"
 "cargo:bacon" = "3.24.0"
 
 [env]
@@ -137,10 +138,6 @@ run = "mbx tui"
 [tasks.sloc]
 description = "Count Rust source lines"
 run = "scc --include-ext=rs --no-cocomo --no-complexity --no-size"
-
-[tasks.changelog]
-description = "Generate the latest release changelog"
-run = "git-cliff --config cliff.toml --latest --strip header -o CHANGES.md"
 
 [tasks.setup]
 description = "Prepare this checkout for development"

@@ -8,8 +8,7 @@ header = """
 """
 body = """
 {% if version %}\
-    ## {{ version | trim_start_matches(pat="v") }}
-    _Released: {{ timestamp | date(format="%Y-%m-%d") }}_\n
+    ## {{ version | replace(from="-v", to=" ") }}
 {% else %}\
     ## Unreleased\n
 {% endif %}\
@@ -23,5 +22,5 @@ trim = true
 conventional_commits = false
 filter_unconventional = false
 split_commits = false
-tag_pattern = "v[0-9].*"
+tag_pattern = "^(spillover(-bio)?-)?v[0-9]+\\.[0-9]+\\.[0-9]+$"
 sort_commits = "newest"
