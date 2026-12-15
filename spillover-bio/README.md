@@ -96,6 +96,30 @@ If a record already carries the matching validation state, use
 For an in-memory batch, select `.arena(&mut arena).fasta()` or
 `.arena(&mut arena).checked_fastq()` on `InMemoryBuilder` instead.
 
+## Unsorted batches
+
+Use `SeqRecordArena` directly when you need to retain a batch in input order
+without sorting. `push` copies the fields without validation. `reads()` borrows
+them without allocating a list of views, and `get_read(i)` does a constant-time
+lookup. `clear()` retains the storage for the next batch.
+
+```rust
+use spillover_bio::{SeqRecordArena, SeqRecordView};
+
+let mut arena = SeqRecordArena::new();
+let read = SeqRecordView::new(b"r1", b"AC", b"!!");
+arena.push(&read)?;
+assert_eq!(arena.get_read(0), Some(read));
+assert!(arena.reads().eq([read]));
+arena.clear();
+```
+
+**Use `arena.reads().len()` to count physical reads.** The `Buffer` trait's
+`arena.len()` counts logical sort items. If a dropped sorter leaves a complete
+pair and a singleton buffered, that's two items but three reads. Index 1
+is the pair's second mate, not the singleton. Building a new sorter with
+`.arena(&mut arena)` clears the previous contents.
+
 ## Paired reads
 
 Whole read pairs use the same builder and sorting lifecycle:

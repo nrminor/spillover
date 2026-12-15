@@ -7,12 +7,36 @@ use spillover::sorter::{
 
 use super::{QualityPart, ReadPair, SeqRecordView, Unchecked, checked, checked_payload_len};
 
-/// Reusable byte storage for arena-backed sequence record buffering.
+/// Reusable storage for unsorted batches and arena-backed sorters.
 ///
-/// Each read contributes its field bytes and one metadata entry. An external
-/// sorter stages a pair as one item, reserving space for both reads before
-/// appending either. An absent mate takes no space. The arena retains its
-/// allocations across spills and can be reused for another record shape.
+/// For an unsorted batch, [push](Self::push) reads, borrow them in insertion
+/// order with [`reads`](Self::reads) or by index with [`get_read`](Self::get_read),
+/// then [clear](Self::clear) the arena to reuse its allocations.
+///
+/// **Count reads with `arena.reads().len()`, not [`Buffer::len`].** The latter
+/// counts logical sort items. A complete pair is one item but two physical
+/// reads, even if one mate has no payload. A singleton counts once either way.
+/// This matters if a sorter is dropped with records still buffered.
+///
+/// ```
+/// use spillover::sorter::Buffer;
+/// use spillover_bio::{Builder, ReadPair, SeqRecordArena, SeqRecordView};
+///
+/// let mut arena = SeqRecordArena::new();
+/// let first = SeqRecordView::new(b"r/1", b"AC", b"!!");
+/// let mate = SeqRecordView::new(b"r/2", b"GT", b"##");
+/// let pair = ReadPair::from_mates(first, mate);
+/// let mut sorter = Builder::new().sort_by_pair_name().arena(&mut arena).build();
+/// sorter.push(&pair)?;
+/// drop(sorter);
+///
+/// arena.push(&first)?;
+/// assert_eq!(arena.len(), 2);         // one pair and one singleton
+/// assert_eq!(arena.reads().len(), 3); // R1, R2, singleton
+/// assert_eq!(arena.get_read(1), Some(mate));
+/// arena.clear();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Default)]
 pub struct SeqRecordArena {
     bytes: Vec<u8>,
@@ -83,9 +107,11 @@ struct ArenaRecord {
     // Only the leading read in a frame can have a mate; its metadata follows
     // immediately. A present mate may have no payload bytes.
     has_mate: bool,
-    name_len: usize,
-    sequence_len: usize,
-    quality_len: usize,
+    // Exclusive ends in the arena byte buffer. Each read starts at the
+    // previous quality_end, or zero for the first read.
+    name_end: usize,
+    sequence_end: usize,
+    quality_end: usize,
 }
 
 #[cfg(test)]
@@ -181,25 +207,123 @@ impl Captured<'_> {
 }
 
 impl SeqRecordArena {
+    /// Append one read without sorting or validation.
+    ///
+    /// The arena copies the fields before returning, so the caller can reuse
+    /// the input buffer immediately. For a read without quality scores, use
+    /// [`SeqRecordView::from_sequence`].
+    ///
+    /// # Errors
+    /// If capacity overflows or reservation fails, no read is inserted.
+    pub fn push<R: QualityPart + ?Sized>(&mut self, record: &R) -> Result<(), BufferError> {
+        let first = capture(record);
+        let unit = Captured {
+            first,
+            second: None,
+        };
+        self.admit_captured(&unit)
+    }
+
+    /// Borrow unchecked views in insertion order without allocating.
+    ///
+    /// Both mates of a retained pair are yielded, R1 followed by R2.
+    /// The iterator's length counts remaining reads, not [`Buffer::len`] items.
+    #[must_use]
+    pub fn reads(&self) -> impl ExactSizeIterator<Item = SeqRecordView<'_>> {
+        self.entries().map(|(_, read)| read)
+    }
+
+    /// Borrow an unchecked view at a zero-based physical read index in O(1).
+    ///
+    /// Indices follow [`reads`](Self::reads), not logical sort items.
+    /// Returns `None` when `index >= self.reads().len()`.
+    #[must_use]
+    pub fn get_read(&self, index: usize) -> Option<SeqRecordView<'_>> {
+        let prefix = self.records.get(..=index)?;
+        let (record, earlier) = prefix.split_last()?;
+        let start = earlier.last().map_or(0, |previous| previous.quality_end);
+        Some(record.view(&self.bytes, start))
+    }
+
+    /// Discard all buffered reads without releasing capacity.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.records.clear();
+        self.units = 0;
+    }
+
+    fn entries<S>(&self) -> impl ExactSizeIterator<Item = (bool, SeqRecordView<'_, S>)> {
+        let end = self.records.last().map_or(0, |record| record.quality_end);
+        debug_assert_eq!(end, self.bytes.len());
+        let mut start = 0;
+        self.records.iter().map(move |record| {
+            let view = record.view(&self.bytes, start);
+            start = record.quality_end;
+            (record.has_mate, view)
+        })
+    }
+
+    fn admit_captured(&mut self, unit: &Captured<'_>) -> Result<(), BufferError> {
+        let (payload_len, record_count) = unit.lengths(self)?;
+        let units = self
+            .len()
+            .checked_add(1)
+            .ok_or(BufferError::CapacityOverflow)?;
+        let payload_target =
+            growth_target(&self.bytes, payload_len).ok_or(BufferError::CapacityOverflow)?;
+        let metadata_target =
+            growth_target(&self.records, record_count).ok_or(BufferError::CapacityOverflow)?;
+        if payload_target > self.bytes.capacity() {
+            let additional = payload_target
+                .checked_sub(self.bytes.len())
+                .ok_or(BufferError::CapacityOverflow)?;
+            self.bytes
+                .try_reserve_exact(additional)
+                .map_err(BufferError::Reserve)?;
+        }
+        if metadata_target > self.records.capacity() {
+            let additional = metadata_target
+                .checked_sub(self.records.len())
+                .ok_or(BufferError::CapacityOverflow)?;
+            #[cfg(test)]
+            if FAIL_METADATA_RESERVATION.with(|fail| fail.replace(false)) {
+                return Err(BufferError::CapacityOverflow);
+            }
+            self.records
+                .try_reserve_exact(additional)
+                .map_err(BufferError::Reserve)?;
+        }
+        // Both allocations can now hold the entire frame.
+        self.append(unit.first, unit.second.is_some());
+        if let Some(second) = unit.second {
+            self.append(second, false);
+        }
+        self.units = units;
+        Ok(())
+    }
+
     fn append(&mut self, read: SeqRecordView<'_>, has_mate: bool) {
         self.bytes.extend_from_slice(read.name);
+        let name_end = self.bytes.len();
         self.bytes.extend_from_slice(read.sequence);
+        let sequence_end = self.bytes.len();
         self.bytes.extend_from_slice(read.quality);
+        let quality_end = self.bytes.len();
         self.records.push(ArenaRecord {
             has_mate,
-            name_len: read.name.len(),
-            sequence_len: read.sequence.len(),
-            quality_len: read.quality.len(),
+            name_end,
+            sequence_end,
+            quality_end,
         });
     }
 }
 
 impl ArenaRecord {
-    const fn take<'a, S>(&self, bytes: &mut &'a [u8]) -> SeqRecordView<'a, S> {
-        let (name, rest) = bytes.split_at(self.name_len);
-        let (sequence, rest) = rest.split_at(self.sequence_len);
-        let (quality, rest) = rest.split_at(self.quality_len);
-        *bytes = rest;
+    const fn view<'a, S>(&self, bytes: &'a [u8], start: usize) -> SeqRecordView<'a, S> {
+        let (through_quality, _) = bytes.split_at(self.quality_end);
+        let (through_sequence, quality) = through_quality.split_at(self.sequence_end);
+        let (through_name, sequence) = through_sequence.split_at(self.name_end);
+        let (_, name) = through_name.split_at(start);
         SeqRecordView {
             name,
             sequence,
@@ -215,17 +339,13 @@ impl<S, P> Window<S, P> {
         assemble: impl Fn(SeqRecordView<'a, S>, Option<SeqRecordView<'a, S>>) -> Option<T>,
     ) -> Vec<T> {
         let mut views = Vec::with_capacity(self.len());
-        let mut bytes = self.storage.bytes.as_slice();
-        let mut records = self.storage.records.iter();
-        while let Some(record) = records.next() {
-            // Admission commits metadata and bytes together, so the window
-            // contains only complete frames of the selected shape.
-            let first = record.take(&mut bytes);
-            let second = if record.has_mate {
-                let Some(mate) = records.next() else {
+        let mut records = self.storage.entries();
+        while let Some((has_mate, first)) = records.next() {
+            let second = if has_mate {
+                let Some((_, mate)) = records.next() else {
                     break;
                 };
-                Some(mate.take(&mut bytes))
+                Some(mate)
             } else {
                 None
             };
@@ -235,14 +355,7 @@ impl<S, P> Window<S, P> {
             views.push(item);
         }
         assert_eq!(views.len(), self.len(), "incomplete arena frame");
-        debug_assert!(bytes.is_empty());
         views
-    }
-
-    fn reset(&mut self) {
-        self.storage.bytes.clear();
-        self.storage.records.clear();
-        self.storage.units = 0;
     }
 }
 
@@ -259,52 +372,14 @@ where
         let lengths = unit.lengths(&self.storage).ok();
         let projection = self.memory_for_lengths(lengths, next_count);
         let output = before(self, projection)?;
-        self.admit_captured(unit)?;
-        Ok(output)
-    }
 
-    fn admit_captured(&mut self, unit: &Captured<'_>) -> Result<(), BufferError> {
-        // The callback may have spilled and cleared the previous window.
-        let (payload_len, record_count) = unit.lengths(&self.storage)?;
-        let units = self
-            .len()
-            .checked_add(1)
-            .ok_or(BufferError::CapacityOverflow)?;
+        // A preflush may have cleared the window. Check the view array
+        // against the new count before committing either mate.
+        let units = self.len().saturating_add(1);
         Layout::array::<<&mut Self as ChunkBuffer>::Item>(units)
             .map_err(|_| BufferError::CapacityOverflow)?;
-        let payload_target =
-            growth_target(&self.storage.bytes, payload_len).ok_or(BufferError::CapacityOverflow)?;
-        let metadata_target = growth_target(&self.storage.records, record_count)
-            .ok_or(BufferError::CapacityOverflow)?;
-        if payload_target > self.storage.bytes.capacity() {
-            let additional = payload_target
-                .checked_sub(self.storage.bytes.len())
-                .ok_or(BufferError::CapacityOverflow)?;
-            self.storage
-                .bytes
-                .try_reserve_exact(additional)
-                .map_err(BufferError::Reserve)?;
-        }
-        if metadata_target > self.storage.records.capacity() {
-            let additional = metadata_target
-                .checked_sub(self.storage.records.len())
-                .ok_or(BufferError::CapacityOverflow)?;
-            #[cfg(test)]
-            if FAIL_METADATA_RESERVATION.with(|fail| fail.replace(false)) {
-                return Err(BufferError::CapacityOverflow);
-            }
-            self.storage
-                .records
-                .try_reserve_exact(additional)
-                .map_err(BufferError::Reserve)?;
-        }
-        // Both allocations can now hold the entire frame.
-        self.storage.append(unit.first, unit.second.is_some());
-        if let Some(second) = unit.second {
-            self.storage.append(second, false);
-        }
-        self.storage.units = units;
-        Ok(())
+        self.storage.admit_captured(unit)?;
+        Ok(output)
     }
 
     fn memory_for_lengths(&self, lengths: Option<(usize, usize)>, units: usize) -> BufferMemory {
@@ -463,7 +538,7 @@ impl<'a, S: 'a> ChunkBuffer for &'a mut Window<S> {
     }
 
     fn clear(self) {
-        self.reset();
+        self.storage.clear();
     }
 }
 
@@ -479,7 +554,7 @@ impl<'a> ChunkBuffer for &'a mut Window<Unchecked, ReadPair<()>> {
     }
 
     fn clear(self) {
-        self.reset();
+        self.storage.clear();
     }
 }
 
@@ -495,7 +570,7 @@ impl<'a> ChunkBuffer for &'a mut Window<Unchecked, ReadPair<(), Option<()>>> {
     }
 
     fn clear(self) {
-        self.reset();
+        self.storage.clear();
     }
 }
 

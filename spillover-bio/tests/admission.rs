@@ -8,7 +8,7 @@ use spillover::{
 };
 use spillover_bio::{
     AdmitRecord, Builder, DryIceCodec, HasQuality, InMemoryBuilder, NoQuality, QualityPart,
-    SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView, ValidationError,
+    ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView, ValidationError,
     codec::FastaCodec,
     radix::RadixThenRefine,
     sort::{
@@ -17,6 +17,70 @@ use spillover_bio::{
     },
 };
 use std::{cell::Cell, cmp::Ordering};
+
+#[test]
+fn unsorted_reads_preserve_field_boundaries_and_insertion_order() {
+    let mut arena = SeqRecordArena::new();
+    let empty = SeqRecordView::new(b"", b"", b"");
+    let fastq = SeqRecordView::new(b"z description", b"AC", b"#!");
+    let protein = SeqRecordView::from_sequence(b"a", b"mKw*");
+    let rows = [empty, fastq, empty, protein, empty];
+    for row in rows {
+        arena.push(&row).expect("append read");
+    }
+
+    assert_eq!(arena.reads().len(), rows.len());
+    assert!(arena.reads().eq(rows));
+    let suffix = arena.reads().skip(2);
+    assert!(suffix.eq([empty, protein, empty]));
+    for (index, row) in rows.into_iter().enumerate().rev() {
+        assert_eq!(arena.get_read(index), Some(row));
+    }
+    assert_eq!(arena.get_read(rows.len()), None);
+    assert_eq!(arena.get_read(usize::MAX), None);
+
+    let capacity = arena.capacity();
+    arena.clear();
+    assert!(arena.is_empty());
+    assert_eq!(arena.byte_len(), 0);
+    assert_eq!(arena.get_read(0), None);
+
+    let mut sequence = *b"AC";
+    let input = SeqRecordView::new(fastq.name(), &sequence, fastq.quality());
+    arena.push(&input).expect("reuse arena");
+    sequence.fill(b'T');
+    assert_eq!(arena.get_read(0), Some(fastq));
+    assert_eq!(arena.capacity(), capacity);
+}
+
+#[test]
+fn retained_pair_counts_once_but_exposes_both_reads() {
+    let mut arena = SeqRecordArena::new();
+    let first = SeqRecordView::new(b"z", b"A", b"!");
+    let mate = SeqRecordView::new(b"a", b"GC", b"##");
+    let pair = ReadPair::from_mates(first, mate);
+    let builder = Builder::new().sort_by_pair_name();
+    let mut sorter = builder.arena(&mut arena).build();
+    sorter.push(&pair).expect("stage pair");
+    drop(sorter);
+
+    assert_eq!(arena.len(), 1);
+    assert_eq!(arena.reads().len(), 2);
+    assert_eq!(arena.get_read(1), Some(mate));
+    arena.push(&first).expect("append singleton");
+    assert_eq!(arena.len(), 2);
+    assert!(arena.reads().eq([first, mate, first]));
+
+    let builder = Builder::new().sort_by_pair_name();
+    let mut next = builder.arena(&mut arena).build();
+    next.push(&pair).expect("new sorter clears previous batch");
+    let mut output = next.finish().expect("finish pair");
+    let decoded = output.next().expect("one pair").expect("decode pair");
+    assert_eq!(decoded.r1().as_view(), first);
+    assert_eq!(decoded.r2().as_view(), mate);
+    assert!(output.next().is_none());
+    assert!(arena.is_empty());
+}
 
 struct Row<'a> {
     header: &'a [u8],
