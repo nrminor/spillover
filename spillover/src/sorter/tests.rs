@@ -115,31 +115,29 @@ fn borrowed_count_admission_failure_boundaries() {
         failure: Some(&message),
     };
     let mut session = Session::new(
-        ArenaBuffer {
-            storage: &mut storage,
-        },
+        WindowBuffer::borrowed(&mut storage),
         AdmissionRuns::default(),
     );
-    let result = session.push_borrowed_item(&2, 1);
+    let result = session.push_window_item(&2, 1);
     assert!(matches!(result, Err(PushError::Storage("storage"))));
     assert_eq!(session.accumulator.runs, [vec![1]]);
     assert!(session.buffer().is_empty());
 
     session.buffer.storage.values.push(3);
     session.accumulator.fail = true;
-    let result = session.push_borrowed_item(&4, 1);
+    let result = session.push_window_item(&4, 1);
     assert!(matches!(result, Err(PushError::Run("run"))));
     assert_eq!(session.buffer().values, [3]);
     assert_eq!(session.accumulator.runs, [vec![1]]);
 
     session.buffer.storage.values.clear();
     session.buffer.storage.failure = None;
-    let result = session.push_borrowed_item(&5, 1);
+    let result = session.push_window_item(&5, 1);
     assert!(matches!(result, Err(PushError::Run("run"))));
     assert_eq!(session.buffer().values, [5]);
 
     session.accumulator.fail = false;
-    session.push_borrowed_item(6, 2).expect("owned input");
+    session.push_window_item(6, 2).expect("owned input");
     assert!(session.buffer().is_empty());
     assert_eq!(session.accumulator.runs, [vec![1], vec![5, 6]]);
 }
@@ -160,12 +158,7 @@ fn borrowed_keyed_storage_failure_does_not_install_accounting() {
         pending: Vec::new(),
         accounting: ByteAccounting::empty(),
     };
-    let mut session = Session::new(
-        ArenaBuffer {
-            storage: &mut storage,
-        },
-        accumulator,
-    );
+    let mut session = Session::new(WindowBuffer::borrowed(&mut storage), accumulator);
     session
         .push_keyed_measured(&1, usize::MAX)
         .expect("first admission");
@@ -188,6 +181,99 @@ fn borrowed_keyed_storage_failure_does_not_install_accounting() {
     assert!(session.buffer().is_empty());
     assert_eq!(session.accumulator.runs.len(), 1);
     assert_eq!(session.accumulator.accounting.derivation_scratch, 0);
+}
+
+fn populated_window() -> AdmissionStorage<'static> {
+    AdmissionStorage {
+        values: vec![99, 98],
+        failure: None,
+    }
+}
+
+#[test]
+fn unkeyed_item_limit_uses_owned_window_storage() {
+    let storage = populated_window();
+    let allocation = storage.values.as_ptr();
+    let holder = WindowBuffer::owned(storage);
+    let builder = Builder::new()
+        .order(Natural)
+        .codec(U64Codec)
+        .max_buffer_items(2);
+    let mut sorter = builder.build_with(holder);
+
+    assert!(sorter.session.buffer().is_empty());
+    sorter.push(3_u64).expect("first input");
+    assert_eq!(sorter.session.buffer().values.as_ptr(), allocation);
+    sorter.push(1_u64).expect("spill first run");
+    sorter.push(2_u64).expect("residual input");
+    assert_eq!(sorter.session.buffer().values.as_ptr(), allocation);
+
+    let output: Result<Vec<_>, _> = sorter.finish().expect("finish").collect();
+    assert_eq!(output.expect("read output"), [1, 2, 3]);
+}
+
+#[test]
+fn unkeyed_byte_limit_uses_owned_window_storage() {
+    let holder = WindowBuffer::owned(populated_window());
+    let builder = Builder::new()
+        .order(Natural)
+        .codec(U64Codec)
+        .byte_limit(ByteLimit::new(usize::MAX));
+    let mut sorter = builder.build_measured_with(holder);
+
+    assert!(sorter.session.buffer().is_empty());
+    sorter.push(2_u64).expect("first input");
+    sorter.push(1_u64).expect("second input");
+    assert_eq!(sorter.session.buffer().values, [2, 1]);
+
+    let output: Result<Vec<_>, _> = sorter.finish().expect("finish").collect();
+    assert_eq!(output.expect("read output"), [1, 2]);
+}
+
+#[test]
+fn keyed_item_limit_uses_owned_window_storage() {
+    let holder = WindowBuffer::owned(populated_window());
+    let builder = Builder::new()
+        .order(KeyOrder)
+        .keyed_codec(U64KeyedCodec)
+        .max_buffer_items(2);
+    let mut sorter = builder.build_keyed_with(holder);
+
+    assert!(sorter.session.buffer().is_empty());
+    sorter.push(3_u64).expect("first input");
+    sorter.push(1_u64).expect("spill first run");
+    sorter.push(2_u64).expect("residual input");
+    assert_eq!(sorter.session.buffer().values, [2]);
+
+    let output: Result<Vec<_>, _> = sorter.finish().expect("finish").collect();
+    assert_eq!(output.expect("read output"), [1, 2, 3]);
+}
+
+fn assert_keyed_measured_window<H: BorrowMut<AdmissionStorage<'static>>>(
+    holder: WindowBuffer<AdmissionStorage<'static>, H>,
+) {
+    let builder = Builder::new()
+        .order(KeyOrder)
+        .keyed_codec(U64KeyedCodec)
+        .byte_limit(ByteLimit::new(usize::MAX));
+    let mut sorter = builder.build_keyed_measured_with(holder);
+
+    assert!(sorter.session.buffer().is_empty());
+    sorter.push(&2_u64).expect("first input");
+    sorter.push(&1_u64).expect("second input");
+    assert_eq!(sorter.session.buffer().values, [2, 1]);
+
+    let output: Result<Vec<_>, _> = sorter.finish().expect("finish").collect();
+    assert_eq!(output.expect("read output"), [1, 2]);
+}
+
+#[test]
+fn keyed_byte_limit_infers_owned_and_borrowed_window_holders() {
+    assert_keyed_measured_window(WindowBuffer::owned(populated_window()));
+
+    let mut storage = populated_window();
+    assert_keyed_measured_window(WindowBuffer::borrowed(&mut storage));
+    assert!(storage.is_empty());
 }
 
 #[test]

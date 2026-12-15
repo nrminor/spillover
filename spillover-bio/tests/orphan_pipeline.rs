@@ -21,7 +21,7 @@ use spillover::{
 use spillover_bio::{
     Builder, QualityPart,
     codec::{DryIceCodec, OrphanPairCodec},
-    record::{ReadPair, SeqRecord, SeqRecordParts},
+    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{CompatibleWith, Reverse, in_memory::Builder as MemoryBuilder},
 };
 
@@ -818,6 +818,97 @@ fn name_ties_choose_the_same_representatives_across_merge_plans() -> TestResult 
         if kept != [singleton.clone(), pair.clone()] {
             return Err(format!("wrong representatives: {kept:?}").into());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn owned_arena_moves_between_workers_without_borrowing_its_input() {
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
+    let codec = DryIceCodec::new().orphan_pairs();
+    let dedup = AdjacentDedup::new(same_sequences);
+    let mut sorter = Builder::new()
+        .sort_by(order)
+        .codec(codec)
+        .owned_arena()
+        .dedup(dedup)
+        .measured_budget(1)
+        .build();
+
+    for suffix in [b'z', b'b', b'a'] {
+        let name = [b'/', suffix];
+        let first = SeqRecordView::new(b"first", b"AC", b"!!");
+        let second = SeqRecordView::new(&name, b"G", b"#");
+        let unit = ReadPair::from_optional_mates(Some(first), Some(second)).expect("pair");
+        sorter.push(&unit).expect("spill pair");
+    }
+
+    let worker = std::thread::spawn(move || {
+        let read = SeqRecordView::new(b"single", b"AC", b"!!");
+        let unit = ReadPair::from_optional_mates(None, Some(read)).expect("singleton");
+        sorter.push(&unit).expect("spill singleton");
+        let output = sorter.finish().expect("merge runs");
+        let mut names = Vec::new();
+        output
+            .items()
+            .try_for_each(|unit| {
+                let read = unit.r2().as_ref().unwrap_or_else(|| unit.r1());
+                names.push(read.name().to_vec());
+                Ok::<_, Infallible>(())
+            })
+            .expect("visit representatives");
+        names
+    });
+    let names = worker.join().expect("worker completed");
+    assert_eq!(names, [b"single".as_slice(), b"/a"]);
+}
+
+#[test]
+fn borrowed_pair_arena_preserves_framing_across_runs_and_reuse() -> TestResult {
+    let mut arena = SeqRecordArena::new();
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
+    let codec = DryIceCodec::new().orphan_pairs();
+    let input = fixture().ok_or("missing pair")?;
+    let mut expected = input.clone();
+    expected.sort_unstable_by(|left, right| order.compare(left, right));
+
+    let mut sorter = Builder::new()
+        .sort_by(order)
+        .codec(codec)
+        .arena(&mut arena)
+        .build();
+    for unit in &input {
+        let first = unit.r1().as_view();
+        let second = unit.r2().as_ref().map(SeqRecord::as_view);
+        let pair = ReadPair::from_optional_mates(Some(first), second).ok_or("missing read")?;
+        sorter.push(&pair)?;
+    }
+    let output = sorter.finish()?;
+    let capacity = arena.capacity();
+
+    let mut names = Builder::new()
+        .arena(&mut arena)
+        .sort_by_unkeyed(ORPHAN_PAIR_NAME_ORDER)
+        .codec(codec)
+        .max_buffer_items(1)
+        .build();
+    for unit in &input {
+        names.push(unit)?;
+    }
+    let by_name = names.finish()?.collect::<Result<Vec<_>, _>>()?;
+    verify(&input, &by_name, Projection::Name, false);
+
+    let single_reads = Builder::new().sort_by_illumina();
+    let mut single = single_reads.arena(&mut arena).build();
+    let first = SeqRecordView::new(b"single", b"T", b"!");
+    single.push(&first)?;
+    let records = single.finish()?.collect::<Result<Vec<_>, _>>()?;
+    if records.len() != 1 || arena.capacity() != capacity || !arena.is_empty() {
+        return Err("unexpected state after switching to single reads".into());
+    }
+    let actual = output.collect::<Result<Vec<_>, _>>()?;
+    if actual != expected {
+        return Err("reusing the arena changed the first result".into());
     }
     Ok(())
 }

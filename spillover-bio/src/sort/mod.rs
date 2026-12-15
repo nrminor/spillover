@@ -31,7 +31,7 @@ mod sink;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{AdmissionError, Builder, Checked, CompatibleWith};
+pub use builder::{AdmissionError, Builder, Checked, CompatibleWith, KeyedArenaSorter};
 pub use dedup::{FieldDedup, RecordDedup, SortedRecordStream};
 pub use pair::{
     ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_250_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER,

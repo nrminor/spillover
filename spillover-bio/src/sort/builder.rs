@@ -1,10 +1,11 @@
-use std::{fs::File, io::BufReader, marker::PhantomData};
+use std::{borrow::BorrowMut, fs::File, io::BufReader, marker::PhantomData};
 
 use crate::{
     codec::{DryIceCodec, KeyedDryIceCodec, OrphanPairCodec, PairCodec},
     radix::RadixThenRefine,
     record::{
-        HasQuality, NoQuality, SeqRecord, SeqRecordArena, SeqRecordView, Unchecked, Window, checked,
+        HasQuality, NoQuality, ReadPair, SeqRecord, SeqRecordArena, SeqRecordView, Unchecked,
+        Window, checked,
     },
     sort::{
         FieldDedup, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, LONG_READ_ORDER,
@@ -27,8 +28,9 @@ use spillover::{
     key::{DeriveKey, EstimateKeyMemory, Keyed as KeyedEntry, KeyedEntryCompare, KeyedOrder},
     merge::{KeyedRunMerge, MergeConfig, MergeError, RunMerge},
     sorter::{
-        ArenaBuffer, BufferError, Builder as CoreBuilder, ByteLimit, HasCodec, HasOrder, ItemLimit,
-        Keyed as CoreKeyed, MeasuredArena, NeedsCodec, NeedsOrder, PushError, Sorter, Unkeyed,
+        BufferError, Builder as CoreBuilder, ByteLimit, ChunkBuffer, HasCodec, HasOrder, ItemLimit,
+        Keyed as CoreKeyed, MeasuredBuffer, NeedsCodec, NeedsOrder, PushError, Sorter, Unkeyed,
+        WindowBuffer,
     },
 };
 /// Declares that an order supports the configured ordinary run codec.
@@ -185,19 +187,17 @@ pub struct ArenaStorage<'a, T = Unchecked>(
 /// let _ = Builder::new().sort_by(ILLUMINA_PAIR_ORDER).codec(codec).dedup_by_sequence_and_quality().build();
 /// ```
 ///
-/// Pair sorting does not support single-record arena storage:
+/// Arena-backed sorters also reject single-record deduplication for pairs:
 ///
 /// ```compile_fail
 /// use spillover_bio::{Builder, SeqRecordArena};
 /// let mut arena = SeqRecordArena::new();
-/// let _ = Builder::new().sort_by_illumina_pairs().arena(&mut arena).build();
+/// let _ = Builder::new().sort_by_illumina_pairs().arena(&mut arena).dedup_by_name().build();
 /// ```
-/// Ordinary pair sorting cannot use single-read arena storage either:
 ///
 /// ```compile_fail
-/// use spillover_bio::{Builder, SeqRecordArena};
-/// let mut arena = SeqRecordArena::new();
-/// let _ = Builder::new().sort_by_pair_name().arena(&mut arena).build();
+/// use spillover_bio::Builder;
+/// let _ = Builder::new().sort_by_pair_name().owned_arena().dedup_by_sequence().build();
 /// ```
 ///
 /// The same restrictions apply to optional-mate input:
@@ -211,7 +211,7 @@ pub struct ArenaStorage<'a, T = Unchecked>(
 /// use spillover_bio::{Builder, DryIceCodec, SeqRecordArena, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
 /// let mut arena = SeqRecordArena::new();
 /// let codec = DryIceCodec::new().orphan_pairs();
-/// let _ = Builder::new().sort_by(ILLUMINA_ORPHAN_PAIR_ORDER).codec(codec).arena(&mut arena).build();
+/// let _ = Builder::new().sort_by(ILLUMINA_ORPHAN_PAIR_ORDER).codec(codec).arena(&mut arena).dedup_by_name().build();
 /// ```
 /// A pair sorter cannot accept an individual read:
 ///
@@ -246,11 +246,74 @@ type KeyedSorter<T, O, C, D, CS, L> = Sorter<T, O, C, (), D, CS, CoreKeyed, L>;
 type OwnedKeyedSorter<O, C, D, CS, L> = KeyedSorter<KeyedOwned<C>, O, C, D, CS, L>;
 type UnkeyedArena<O, C, D, CS, L> = Sorter<(), O, C, (), D, CS, Unkeyed, L>;
 type KeyedArena<O, C, D, CS, L> = KeyedSorter<(), O, C, D, CS, L>;
-type ItemWindow<'a, T, O, C, D, CS, M> = <&'a mut Window<T> as Admission<D>>::Output<
-    Sorter<(), O, C, (), D, CS, M, ArenaBuffer<'a, Window<T>>>,
->;
-type MeasuredWindow<'a, T, O, C, D, CS, M> = <&'a mut Window<T> as Admission<D>>::Output<
-    Sorter<(), O, C, (), D, CS, M, MeasuredArena<'a, Window<T>>>,
+
+/// Bind the arena to the codec only after the final codec selection.
+pub struct Arena<A>(A);
+
+/// Select ownership independently of the codec's state and frame.
+pub trait Storage<T, P> {
+    type Holder: BorrowMut<Window<T, P>>;
+
+    fn window(self) -> WindowBuffer<Window<T, P>, Self::Holder>;
+}
+
+impl<'a, T: 'a, P: 'a> Storage<T, P> for Arena<&'a mut SeqRecordArena> {
+    type Holder = &'a mut Window<T, P>;
+
+    fn window(self) -> WindowBuffer<Window<T, P>, Self::Holder> {
+        let window = Window::borrow(self.0);
+        WindowBuffer::borrowed(window)
+    }
+}
+
+impl<T, P> Storage<T, P> for Arena<()> {
+    type Holder = Window<T, P>;
+
+    fn window(self) -> WindowBuffer<Window<T, P>, Self::Holder> {
+        let window = Window::owned();
+        WindowBuffer::owned(window)
+    }
+}
+
+type View<'a, S, P> = <&'a mut Window<S, P> as ChunkBuffer>::Item;
+type Holder<A, T, P> = <Arena<A> as Storage<T, P>>::Holder;
+type Buffer<A, T, P> = WindowBuffer<Window<T, P>, Holder<A, T, P>>;
+type Measured<A, T, P> = MeasuredBuffer<Window<T, P>, Holder<A, T, P>>;
+type ItemWindow<A, T, P, O, C, D, CS, M> =
+    <Buffer<A, T, P> as Admission<D>>::Output<Sorter<(), O, C, (), D, CS, M, Buffer<A, T, P>>>;
+type MeasuredWindow<A, T, P, O, C, D, CS, M> =
+    <Buffer<A, T, P> as Admission<D>>::Output<Sorter<(), O, C, (), D, CS, M, Measured<A, T, P>>>;
+
+/// Name a byte-budgeted sorter built with [`Builder::sort_by`] and
+/// [`Builder::owned_arena`] when storing it in a struct.
+///
+/// Use the ordinary codec passed to the builder, not its keyed run format.
+/// The defaults match `sort_by` without a custom codec, deduplicator or
+/// chunk algorithm. Named shortcuts may select another chunk algorithm.
+///
+/// ```
+/// use spillover_bio::{Builder, DryIceCodec, codec::OrphanPairCodec, sort::{
+///     ILLUMINA_ORPHAN_PAIR_ORDER, KeyedArenaSorter, OrphanPairSequenceOrder,
+/// }};
+///
+/// struct Worker {
+///     sorter: KeyedArenaSorter<OrphanPairSequenceOrder<38>, OrphanPairCodec<DryIceCodec>>,
+/// }
+///
+/// let codec = DryIceCodec::new().orphan_pairs();
+/// let sorter = Builder::new().sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
+///     .codec(codec).owned_arena().build();
+/// let worker = Worker { sorter };
+/// ```
+pub type KeyedArenaSorter<O, C = DryIceCodec, D = NoDedup, CS = Sequential> = MeasuredWindow<
+    (),
+    <C as ArenaState<D>>::State,
+    <C as ArenaState<D>>::Framing,
+    O,
+    Run<O, C>,
+    D,
+    CS,
+    CoreKeyed,
 >;
 
 impl Builder {
@@ -267,11 +330,39 @@ impl Builder {
     }
 }
 impl<B, M> Builder<B, OwnedStorage, M> {
-    /// Select caller-owned single-read arena storage.
-    pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<B, ArenaStorage<'_>, M> {
+    /// Reuse caller-owned storage across sorters. Each push copies the
+    /// borrowed fields of one read, complete pair, or optional-mate pair.
+    /// The selected codec determines which of these inputs to supply.
+    pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<B, Arena<&mut SeqRecordArena>, M> {
         Builder {
             core: self.core,
-            storage: ArenaStorage(arena, PhantomData),
+            storage: Arena(arena),
+            mode: PhantomData,
+        }
+    }
+
+    /// Give the sorter its own reusable arena instead of borrowing one.
+    ///
+    /// Like [`Self::arena`], this accepts borrowed inputs and retains capacity
+    /// across spills. The sorter does not borrow the input or the arena, so
+    /// it can move into a worker when its configuration is `Send + 'static`.
+    ///
+    /// ```
+    /// use spillover_bio::{Builder, DryIceCodec, ReadPair, SeqRecordView, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
+    /// let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
+    /// let codec = DryIceCodec::new().orphan_pairs();
+    /// let mut sorter = Builder::new().sort_by(order).codec(codec).owned_arena().build();
+    /// let first = SeqRecordView::new(b"read/1", b"AC", b"!!");
+    /// let unit = ReadPair::from_optional_mates(Some(first), None).unwrap();
+    /// sorter.push(&unit)?;
+    /// let records = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(records.len(), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn owned_arena(self) -> Builder<B, Arena<()>, M> {
+        Builder {
+            core: self.core,
+            storage: Arena(()),
             mode: PhantomData,
         }
     }
@@ -440,20 +531,40 @@ where
 }
 
 /// Select a view without requiring owned output from a custom unkeyed codec.
-pub trait ArenaState {
+pub trait ArenaState<D> {
+    type Framing;
     type State;
 }
 
-impl<C: for<'v> EncodeRun<SeqRecordView<'v>>> ArenaState for C {
+impl<D, C: for<'v> EncodeRun<SeqRecordView<'v>>> ArenaState<D> for C {
+    type Framing = ();
     type State = Unchecked;
 }
 
-impl<S, Q, N> ArenaState for DryIceCodec<S, Q, N, HasQuality> {
+impl<S, Q, N, D> ArenaState<D> for DryIceCodec<S, Q, N, HasQuality> {
+    type Framing = ();
     type State = HasQuality;
 }
 
-impl<S, Q, N> ArenaState for DryIceCodec<S, Q, N, NoQuality> {
+impl<S, Q, N, D> ArenaState<D> for DryIceCodec<S, Q, N, NoQuality> {
+    type Framing = ();
     type State = NoQuality;
+}
+
+impl<S, Q, N, D> ArenaState<D> for PairCodec<DryIceCodec<S, Q, N>>
+where
+    D: AdjacentDeduplicator<ReadPair<SeqRecord>>,
+{
+    type State = Unchecked;
+    type Framing = ReadPair<()>;
+}
+
+impl<D> ArenaState<D> for OrphanPairCodec<DryIceCodec>
+where
+    D: AdjacentDeduplicator<ReadPair<SeqRecord, Option<SeqRecord>>>,
+{
+    type State = Unchecked;
+    type Framing = ReadPair<(), Option<()>>;
 }
 
 /// Add admission only to a checked window. The Core constructor clears the storage.
@@ -461,13 +572,15 @@ pub trait Admission<D>: Sized {
     type Output<B>;
     fn configure<C, B>(self, core: C, build: fn(C, Self) -> B) -> Self::Output<B>;
 }
-impl<D> Admission<D> for &mut Window {
+impl<D, P, H> Admission<D> for WindowBuffer<Window<Unchecked, P>, H> {
     type Output<B> = B;
     fn configure<C, B>(self, core: C, build: fn(C, Self) -> B) -> B {
         build(core, self)
     }
 }
-impl<T: checked::State, D: AdjacentDeduplicator<SeqRecord<T>>> Admission<D> for &mut Window<T> {
+impl<T: checked::State, D: AdjacentDeduplicator<SeqRecord<T>>, H> Admission<D>
+    for WindowBuffer<Window<T>, H>
+{
     type Output<B> = Checked<B>;
     fn configure<C, B>(self, core: C, build: fn(C, Self) -> B) -> Checked<B> {
         let sorter = build(core, self);
@@ -475,90 +588,97 @@ impl<T: checked::State, D: AdjacentDeduplicator<SeqRecord<T>>> Admission<D> for 
     }
 }
 
-impl<'a, O, C, D, CS, T: 'static> Selected<O, C, ItemLimit, D, CS, ArenaStorage<'a>, Unkeyed>
+impl<A, O, C, D, CS, T: 'static, P: 'static> Selected<O, C, ItemLimit, D, CS, Arena<A>, Unkeyed>
 where
     C: Codec
-        + ArenaState<State = T>
+        + ArenaState<D, State = T, Framing = P>
         + EncodeRun<Decoded<C>>
-        + for<'v> EncodeRun<SeqRecordView<'v, T>>,
-    O: CompatibleWith<C> + Compare<Decoded<C>> + for<'v> Compare<SeqRecordView<'v, T>>,
-    for<'v> CS: ChunkSorter<SeqRecordView<'v, T>, O>,
-    &'a mut Window<T>: Admission<D>,
+        + for<'v> EncodeRun<View<'v, T, P>>,
+    O: CompatibleWith<C> + Compare<Decoded<C>> + for<'v> Compare<View<'v, T, P>>,
+    for<'v> CS: ChunkSorter<View<'v, T, P>, O>,
+    for<'v> &'v mut Window<T, P>: ChunkBuffer,
+    Arena<A>: Storage<T, P>,
+    Buffer<A, T, P>: Admission<D>,
 {
-    /// Build in caller-owned single-read storage.
+    /// Build with arena storage using the final codec’s record shape.
     #[must_use]
-    pub fn build(self) -> ItemWindow<'a, T, O, C, D, CS, Unkeyed> {
-        let window: &'a mut Window<T> = Window::borrow(self.storage.0);
-        window.configure(self.core, CoreBuilder::build_in)
+    pub fn build(self) -> ItemWindow<A, T, P, O, C, D, CS, Unkeyed> {
+        let window: Buffer<A, T, P> = self.storage.window();
+        window.configure(self.core, CoreBuilder::build_with)
     }
 }
 
-impl<'a, O, C, D, CS, T: 'static> Selected<O, C, ByteLimit, D, CS, ArenaStorage<'a>, Unkeyed>
+impl<A, O, C, D, CS, T: 'static, P: 'static> Selected<O, C, ByteLimit, D, CS, Arena<A>, Unkeyed>
 where
     C: Codec
-        + ArenaState<State = T>
+        + ArenaState<D, State = T, Framing = P>
         + EncodeRun<Decoded<C>>
-        + for<'v> EncodeRun<SeqRecordView<'v, T>>,
-    O: CompatibleWith<C> + Compare<Decoded<C>> + for<'v> Compare<SeqRecordView<'v, T>>,
-    for<'v> CS: ChunkSorter<SeqRecordView<'v, T>, O> + EstimateSortMemory<SeqRecordView<'v, T>>,
-    &'a mut Window<T>: Admission<D>,
+        + for<'v> EncodeRun<View<'v, T, P>>,
+    O: CompatibleWith<C> + Compare<Decoded<C>> + for<'v> Compare<View<'v, T, P>>,
+    for<'v> CS: ChunkSorter<View<'v, T, P>, O> + EstimateSortMemory<View<'v, T, P>>,
+    for<'v> &'v mut Window<T, P>: ChunkBuffer,
+    Arena<A>: Storage<T, P>,
+    Buffer<A, T, P>: Admission<D>,
 {
-    /// Build in caller-owned single-read storage.
+    /// Build with arena storage using the final codec’s record shape.
     #[must_use]
-    pub fn build(self) -> MeasuredWindow<'a, T, O, C, D, CS, Unkeyed> {
-        let window: &'a mut Window<T> = Window::borrow(self.storage.0);
-        window.configure(self.core, CoreBuilder::build_measured_in)
+    pub fn build(self) -> MeasuredWindow<A, T, P, O, C, D, CS, Unkeyed> {
+        let window: Buffer<A, T, P> = self.storage.window();
+        window.configure(self.core, CoreBuilder::build_measured_with)
     }
 }
 
-impl<'a, O, C, D, CS, T: 'static> Selected<O, C, ItemLimit, D, CS, ArenaStorage<'a>, CoreKeyed>
+impl<A, O, C, D, CS, T: 'static, P: 'static> Selected<O, C, ItemLimit, D, CS, Arena<A>, CoreKeyed>
 where
-    C: AttachKey<O::StoredKey>,
+    C: AttachKey<O::StoredKey> + ArenaState<D, State = T, Framing = P>,
     O::StoredKey: dryice::RecordKey,
-    KeyedCursor<Run<O, C>>: TakeOwned<Owned = SeqRecord<T>>,
     Run<O, C>: KeyedCodec<Key = O::StoredKey>
         + EncodeKeyedRun<KeyedDecoded<Run<O, C>>>
-        + for<'v> EncodeKeyedRun<SeqRecordView<'v, T>>,
+        + for<'v> EncodeKeyedRun<View<'v, T, P>>,
     O: KeyedOrder
         + CompatibleWith<C>
         + Compare<KeyedDecoded<Run<O, C>>>
-        + for<'v> Compare<SeqRecordView<'v, T>>
-        + for<'v> DeriveKey<SeqRecordView<'v, T>>,
-    for<'v, 'o> CS: ChunkSorter<KeyedEntry<usize, O::StoredKey>, KeyedEntryCompare<'o, SeqRecordView<'v, T>, O>>,
-    &'a mut Window<T>: Admission<D>,
+        + for<'v> Compare<View<'v, T, P>>
+        + for<'v> DeriveKey<View<'v, T, P>>,
+    for<'v, 'o> CS:
+        ChunkSorter<KeyedEntry<usize, O::StoredKey>, KeyedEntryCompare<'o, View<'v, T, P>, O>>,
+    for<'v> &'v mut Window<T, P>: ChunkBuffer,
+    Arena<A>: Storage<T, P>,
+    Buffer<A, T, P>: Admission<D>,
 {
-    /// Build in caller-owned single-read storage.
+    /// Build with arena storage using the final codec’s record shape.
     #[must_use]
-    pub fn build(self) -> ItemWindow<'a, T, O, Run<O, C>, D, CS, CoreKeyed> {
+    pub fn build(self) -> ItemWindow<A, T, P, O, Run<O, C>, D, CS, CoreKeyed> {
         let core = self.core.map_keyed_codec(AttachKey::attach);
-        let window: &'a mut Window<T> = Window::borrow(self.storage.0);
-        window.configure(core, CoreBuilder::build_keyed_in)
+        let window: Buffer<A, T, P> = self.storage.window();
+        window.configure(core, CoreBuilder::build_keyed_with)
     }
 }
 
-impl<'a, O, C, D, CS, T: 'static> Selected<O, C, ByteLimit, D, CS, ArenaStorage<'a>, CoreKeyed>
+impl<A, O, C, D, CS, T: 'static, P: 'static> Selected<O, C, ByteLimit, D, CS, Arena<A>, CoreKeyed>
 where
-    C: AttachKey<O::StoredKey>,
+    C: AttachKey<O::StoredKey> + ArenaState<D, State = T, Framing = P>,
     O::StoredKey: dryice::RecordKey,
-    KeyedCursor<Run<O, C>>: TakeOwned<Owned = SeqRecord<T>>,
     Run<O, C>: KeyedCodec<Key = O::StoredKey>
         + EncodeKeyedRun<KeyedDecoded<Run<O, C>>>
-        + for<'v> EncodeKeyedRun<SeqRecordView<'v, T>>,
+        + for<'v> EncodeKeyedRun<View<'v, T, P>>,
     O: KeyedOrder
         + CompatibleWith<C>
         + Compare<KeyedDecoded<Run<O, C>>>
-        + for<'v> Compare<SeqRecordView<'v, T>>
-        + for<'v> DeriveKey<SeqRecordView<'v, T>>,
-    for<'v, 'o> CS: ChunkSorter<KeyedEntry<usize, O::StoredKey>, KeyedEntryCompare<'o, SeqRecordView<'v, T>, O>>
+        + for<'v> Compare<View<'v, T, P>>
+        + for<'v> DeriveKey<View<'v, T, P>>,
+    for<'v, 'o> CS: ChunkSorter<KeyedEntry<usize, O::StoredKey>, KeyedEntryCompare<'o, View<'v, T, P>, O>>
         + EstimateSortMemory<KeyedEntry<usize, O::StoredKey>>,
-    &'a mut Window<T>: Admission<D>,
+    for<'v> &'v mut Window<T, P>: ChunkBuffer,
+    Arena<A>: Storage<T, P>,
+    Buffer<A, T, P>: Admission<D>,
 {
-    /// Build in caller-owned single-read storage.
+    /// Build with arena storage using the final codec’s record shape.
     #[must_use]
-    pub fn build(self) -> MeasuredWindow<'a, T, O, Run<O, C>, D, CS, CoreKeyed> {
+    pub fn build(self) -> MeasuredWindow<A, T, P, O, Run<O, C>, D, CS, CoreKeyed> {
         let core = self.core.map_keyed_codec(AttachKey::attach);
-        let window: &'a mut Window<T> = Window::borrow(self.storage.0);
-        window.configure(core, CoreBuilder::build_keyed_measured_in)
+        let window: Buffer<A, T, P> = self.storage.window();
+        window.configure(core, CoreBuilder::build_keyed_measured_with)
     }
 }
 
@@ -1004,7 +1124,8 @@ macro_rules! checked_methods {
     };
 }
 
-impl<O, C, D, CS, T: checked::State> Checked<UnkeyedArena<O, C, D, CS, ArenaBuffer<'_, Window<T>>>>
+impl<O, C, D, CS, T: checked::State, H: BorrowMut<Window<T>>>
+    Checked<UnkeyedArena<O, C, D, CS, WindowBuffer<Window<T>, H>>>
 where
     C: Codec<Error = DryIceError> + EncodeRun<Decoded<C>> + for<'v> EncodeRun<SeqRecordView<'v, T>>,
     O: Compare<Decoded<C>> + for<'v> Compare<SeqRecordView<'v, T>>,
@@ -1013,7 +1134,8 @@ where
     checked_methods!(RunMerge<C, O>);
 }
 
-impl<O, C, D, CS, T: checked::State> Checked<KeyedArena<O, C, D, CS, ArenaBuffer<'_, Window<T>>>>
+impl<O, C, D, CS, T: checked::State, H: BorrowMut<Window<T>>>
+    Checked<KeyedArena<O, C, D, CS, WindowBuffer<Window<T>, H>>>
 where
     C: KeyedCodec<Key = O::StoredKey, Error = DryIceError>
         + EncodeKeyedRun<KeyedDecoded<C>>
@@ -1027,8 +1149,8 @@ where
     checked_methods!(KeyedRunMerge<C, O, (), CoreKeyed>);
 }
 
-impl<O, C, D, CS, T: checked::State>
-    Checked<UnkeyedArena<O, C, D, CS, MeasuredArena<'_, Window<T>>>>
+impl<O, C, D, CS, T: checked::State, H: BorrowMut<Window<T>>>
+    Checked<UnkeyedArena<O, C, D, CS, MeasuredBuffer<Window<T>, H>>>
 where
     C: Codec<Error = DryIceError> + EncodeRun<Decoded<C>> + for<'v> EncodeRun<SeqRecordView<'v, T>>,
     O: Compare<Decoded<C>> + for<'v> Compare<SeqRecordView<'v, T>>,
@@ -1037,7 +1159,8 @@ where
     checked_methods!(RunMerge<C, O>);
 }
 
-impl<O, C, D, CS, T: checked::State> Checked<KeyedArena<O, C, D, CS, MeasuredArena<'_, Window<T>>>>
+impl<O, C, D, CS, T: checked::State, H: BorrowMut<Window<T>>>
+    Checked<KeyedArena<O, C, D, CS, MeasuredBuffer<Window<T>, H>>>
 where
     C: KeyedCodec<Key = O::StoredKey, Error = DryIceError>
         + EncodeKeyedRun<KeyedDecoded<C>>

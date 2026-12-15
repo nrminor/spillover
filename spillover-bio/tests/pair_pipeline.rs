@@ -1,16 +1,17 @@
 //! Exercise paired-read sorting pipelines and error handling.
 
-use std::{cmp::Ordering, convert::Infallible, error::Error};
+use std::{cmp::Ordering, convert::Infallible, error::Error, mem::size_of_val};
 
 use spillover::{
     FanIn,
     compare::Compare,
     merge::{MergeConfig, MergeError},
+    sorter::PushError,
 };
 use spillover_bio::{
     Builder, QualityPart,
     codec::{DryIceCodec, PairCodec},
-    record::{ReadPair, SeqRecord, SeqRecordParts},
+    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{
         CompatibleWith, ILLUMINA_250_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ILLUMINA_PAIR_ORDER,
         PAIR_LENGTHS_ORDER, PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER,
@@ -431,4 +432,70 @@ fn standalone_build_infers_input_without_push_or_output_annotations() {
     build_generic_pair_order(PairTotalLength);
     build_generic_pair_order(Reverse(PairTotalLength));
     build_generic_pair_order(Reverse(Reverse(PairTotalLength)));
+}
+
+#[test]
+fn strict_arenas_accept_borrowed_pairs_without_losing_mate_roles() -> TestResult {
+    let mut arena = SeqRecordArena::new();
+    let mut borrowed = Builder::new()
+        .sort_by_illumina_pairs()
+        .arena(&mut arena)
+        .max_buffer_items(1)
+        .build();
+    let mut owned = Builder::new()
+        .owned_arena()
+        .sort_by_pair_name()
+        .measured_budget(1)
+        .build();
+
+    for (name, base) in [(b"z", b"A"), (b"a", b"T")] {
+        let first = SeqRecordView::new(name, base, b"!");
+        let second = SeqRecordView::new(b"mate", b"C", b"#");
+        let pair = ReadPair::from_mates(first, second);
+        borrowed.push(&pair)?;
+        owned.push(&pair)?;
+    }
+    let sequences = borrowed.finish()?.collect::<Result<Vec<_>, _>>()?;
+    let mut names = owned.finish()?.collect::<Result<Vec<_>, _>>()?;
+    names.reverse();
+    if sequences != names || sequences.len() != 2 {
+        return Err("unexpected pair order".into());
+    }
+    for pair in sequences {
+        if pair.r2().name() != b"mate" || pair.r2().quality() != b"#" {
+            return Err("pair lost its second read".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn measured_pair_arena_charges_payload_metadata_and_one_pair_view() {
+    let mut config = MergeConfig::default();
+    config.temp_dir = Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"));
+    config.write_buffer_bytes = 0;
+    let first = SeqRecordView::new(b"r1", b"A", b"!");
+    let second = SeqRecordView::new(b"r2", b"GT", b"##");
+    let pair = ReadPair::from_mates(first, second);
+    let metadata_bytes = 2 * size_of::<[usize; 4]>();
+    let view_bytes = size_of_val(&pair);
+    let peak = 10 + metadata_bytes + view_bytes;
+
+    for limit in [peak, peak + 1] {
+        let mut arena = SeqRecordArena::new();
+        let mut sorter = Builder::new()
+            .sort_by_pair_name()
+            .arena(&mut arena)
+            .merge_config(config.clone())
+            .measured_budget(limit)
+            .build();
+        let result = sorter.push(&pair);
+        if limit == peak {
+            assert!(matches!(result, Err(PushError::Run(MergeError::Io(_)))));
+        } else {
+            result.expect("one pair fits without spilling");
+        }
+        drop(sorter);
+        assert_eq!(arena.byte_len(), 10);
+    }
 }

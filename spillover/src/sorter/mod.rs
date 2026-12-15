@@ -8,13 +8,18 @@
 //! call [`finish`](Sorter::finish) to get a finalized sorted output
 //! handle.
 //!
+//! The doc-hidden window types and builder methods are integration hooks
+//! for companion crates, not a supported application API. The companion
+//! builder checks that the codec, order and chunk sorter accept the window's
+//! borrowed items before passing storage to Core.
+//!
 //! [`SortKey`]: crate::key::SortKey
 //! [`Compare`]: crate::compare::Compare
 //! [`Codec`]: crate::codec::Codec
 //! [`AdjacentDeduplicator`]: crate::dedup::AdjacentDeduplicator
 //! [`ChunkSorter`]: crate::chunk::ChunkSorter
 
-use std::{alloc::Layout, fs::File, io::BufReader};
+use std::{alloc::Layout, borrow::BorrowMut, fs::File, io::BufReader, marker::PhantomData};
 
 mod builder;
 mod from_inputs;
@@ -91,22 +96,53 @@ where
 type SorterSession<T, SK, Cod, Cmp, CS, M> =
     Session<OwnedBuffer<T>, RunAccumulator<SK, Cod, Cmp, CS, M>>;
 
-type BorrowedUnkeyed<'arena, B, O, C, D, CS> =
-    Sorter<(), O, C, (), D, CS, Unkeyed, ArenaBuffer<'arena, B>>;
+type WindowUnkeyed<B, H, O, C, D, CS> = Sorter<(), O, C, (), D, CS, Unkeyed, WindowBuffer<B, H>>;
 
-type MeasuredUnkeyed<'arena, B, O, C, D, CS> =
-    Sorter<(), O, C, (), D, CS, Unkeyed, MeasuredArena<'arena, B>>;
+type MeasuredUnkeyed<B, H, O, C, D, CS> =
+    Sorter<(), O, C, (), D, CS, Unkeyed, MeasuredBuffer<B, H>>;
 
-#[doc(hidden)]
-pub struct MeasuredArena<'arena, B>(std::marker::PhantomData<&'arena mut B>);
+type WindowKeyed<B, H, O, C, D, CS> = Sorter<(), O, C, (), D, CS, Keyed, WindowBuffer<B, H>>;
 
-type BorrowedKeyed<'arena, B, O, C, D, CS> =
-    Sorter<(), O, C, (), D, CS, Keyed, ArenaBuffer<'arena, B>>;
+type MeasuredKeyed<B, H, O, C, D, CS> = Sorter<(), O, C, (), D, CS, Keyed, MeasuredBuffer<B, H>>;
 
 /// An exclusive loan of reusable storage, held by a sorter.
 #[doc(hidden)]
-pub struct ArenaBuffer<'arena, B> {
-    storage: &'arena mut B,
+pub type ArenaBuffer<'arena, B> = WindowBuffer<B, &'arena mut B>;
+
+/// The measured policy for a sorter with borrowed storage.
+#[doc(hidden)]
+pub type MeasuredArena<'arena, B> = MeasuredBuffer<B, &'arena mut B>;
+
+/// The measured policy for a sorter with a window buffer.
+#[doc(hidden)]
+pub struct MeasuredBuffer<B, H>(PhantomData<WindowBuffer<B, H>>);
+
+/// Holds caller-provided window storage by value or by exclusive loan.
+#[doc(hidden)]
+pub struct WindowBuffer<B, H> {
+    storage: H,
+    _buffer: PhantomData<fn() -> B>,
+}
+
+impl<Storage> WindowBuffer<Storage, Storage> {
+    /// Move storage into the sorter.
+    #[must_use]
+    pub const fn owned(storage: Storage) -> Self {
+        Self {
+            storage,
+            _buffer: PhantomData,
+        }
+    }
+}
+
+impl<'arena, B> WindowBuffer<B, &'arena mut B> {
+    /// Lend storage to the sorter.
+    pub const fn borrowed(storage: &'arena mut B) -> Self {
+        Self {
+            storage,
+            _buffer: PhantomData,
+        }
+    }
 }
 
 mod binding {
@@ -230,24 +266,24 @@ impl<T, O, Cod, CS: SortMemorySummary> Binding<T, O, Cod, (), CS, Unkeyed, ByteL
     type Session = Session<OwnedBuffer<T>, UnkeyedAccumulator<O, Cod, CS, Option<CS::Summary>>>;
     type Policy = usize;
 }
-impl<'a, B, O, C, CS> Binding<(), O, C, (), CS, Unkeyed, ArenaBuffer<'a, B>> for SelectSession {
-    type Session = Session<ArenaBuffer<'a, B>, UnkeyedAccumulator<O, C, CS>>;
+impl<B, H, O, C, CS> Binding<(), O, C, (), CS, Unkeyed, WindowBuffer<B, H>> for SelectSession {
+    type Session = Session<WindowBuffer<B, H>, UnkeyedAccumulator<O, C, CS>>;
     type Policy = usize;
 }
-impl<'a, B, O, C, CS> Binding<(), O, C, (), CS, Unkeyed, MeasuredArena<'a, B>> for SelectSession {
-    type Session = Session<ArenaBuffer<'a, B>, UnkeyedAccumulator<O, C, CS>>;
+impl<B, H, O, C, CS> Binding<(), O, C, (), CS, Unkeyed, MeasuredBuffer<B, H>> for SelectSession {
+    type Session = Session<WindowBuffer<B, H>, UnkeyedAccumulator<O, C, CS>>;
     type Policy = usize;
 }
-impl<'a, B, O, C: crate::codec::KeyedCodec, CS> Binding<(), O, C, (), CS, Keyed, ArenaBuffer<'a, B>>
+impl<B, H, O, C: crate::codec::KeyedCodec, CS> Binding<(), O, C, (), CS, Keyed, WindowBuffer<B, H>>
     for SelectSession
 {
-    type Session = Session<ArenaBuffer<'a, B>, OrderedAccumulator<O, C, CS>>;
+    type Session = Session<WindowBuffer<B, H>, OrderedAccumulator<O, C, CS>>;
     type Policy = usize;
 }
-impl<'a, B, O, C: crate::codec::KeyedCodec, CS>
-    Binding<(), O, C, (), CS, Keyed, MeasuredArena<'a, B>> for SelectSession
+impl<B, H, O, C: crate::codec::KeyedCodec, CS>
+    Binding<(), O, C, (), CS, Keyed, MeasuredBuffer<B, H>> for SelectSession
 {
-    type Session = Session<ArenaBuffer<'a, B>, OrderedAccumulator<O, C, CS, ByteAccounting>>;
+    type Session = Session<WindowBuffer<B, H>, OrderedAccumulator<O, C, CS, ByteAccounting>>;
     type Policy = usize;
 }
 impl<T, O, Cod: crate::codec::KeyedCodec, CS> Binding<T, O, Cod, (), CS, Keyed, ByteLimit>
@@ -601,15 +637,15 @@ impl<T> StorageOwner for OwnedBuffer<T> {
     }
 }
 
-impl<B> StorageOwner for ArenaBuffer<'_, B> {
+impl<B, H: BorrowMut<B>> StorageOwner for WindowBuffer<B, H> {
     type Storage = B;
 
     fn storage(&self) -> &Self::Storage {
-        self.storage
+        self.storage.borrow()
     }
 
     fn storage_mut(&mut self) -> &mut Self::Storage {
-        self.storage
+        self.storage.borrow_mut()
     }
 }
 
@@ -704,7 +740,7 @@ impl<T, A> Session<OwnedBuffer<T>, A> {
     }
 }
 
-impl<B, O, C, D, CS> BorrowedUnkeyed<'_, B, O, C, D, CS>
+impl<B, H: BorrowMut<B>, O, C, D, CS> WindowUnkeyed<B, H, O, C, D, CS>
 where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
@@ -714,7 +750,7 @@ where
     O: Compare<OrdinaryRecord<C>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
     for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>,
 {
-    /// Insert an input and spill when the borrowed storage reaches its item limit.
+    /// Insert an input and spill when the storage reaches its item limit.
     ///
     /// # Errors
     /// Returns a storage preparation or run completion error. A failed preflush
@@ -724,7 +760,7 @@ where
     where
         B: StageInput<I>,
     {
-        self.session.push_borrowed_item(input, self.flush)
+        self.session.push_window_item(input, self.flush)
     }
 
     /// Commit any residual items and return output that does not borrow storage.
@@ -766,7 +802,7 @@ fn unkeyed_peak(
     insertion.max(sorting).max(writing)
 }
 
-impl<B, O, C, D, CS> MeasuredUnkeyed<'_, B, O, C, D, CS>
+impl<B, H: BorrowMut<B>, O, C, D, CS> MeasuredUnkeyed<B, H, O, C, D, CS>
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
@@ -788,7 +824,7 @@ where
         B: StageInput<I, Projection = BufferMemory>,
     {
         let budget = self.flush;
-        let storage = &mut *self.session.buffer.storage;
+        let storage = self.session.buffer.storage_mut();
         let accumulator = &mut self.session.accumulator;
         storage.insert(
             input,
@@ -817,7 +853,7 @@ where
     }
 }
 
-impl<B, O, C, D, CS> BorrowedKeyed<'_, B, O, C, D, CS>
+impl<B, H: BorrowMut<B>, O, C, D, CS> WindowKeyed<B, H, O, C, D, CS>
 where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
@@ -832,7 +868,7 @@ where
             KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
         >,
 {
-    /// Insert an input into borrowed storage.
+    /// Insert an input into window storage.
     ///
     /// # Errors
     /// Returns a storage preparation or run completion error. A failed preflush
@@ -842,10 +878,10 @@ where
     where
         B: StageInput<I>,
     {
-        self.session.push_borrowed_item(input, self.flush)
+        self.session.push_window_item(input, self.flush)
     }
 
-    /// Finish and return output independent of the storage loan.
+    /// Finish and return output independent of the storage.
     ///
     /// # Errors
     /// Returns a spill or merge error.
@@ -855,7 +891,7 @@ where
     }
 }
 
-impl<B, O, C, D, CS> Sorter<(), O, C, (), D, CS, Keyed, MeasuredArena<'_, B>>
+impl<B, H: BorrowMut<B>, O, C, D, CS> MeasuredKeyed<B, H, O, C, D, CS>
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
@@ -896,12 +932,12 @@ where
     }
 }
 
-impl<B, A> Session<ArenaBuffer<'_, B>, A>
+impl<B, H: BorrowMut<B>, A> Session<WindowBuffer<B, H>, A>
 where
     B: Buffer,
     for<'items> &'items mut B: ChunkBuffer,
 {
-    fn push_borrowed_item<I, E>(
+    fn push_window_item<I, E>(
         &mut self,
         input: I,
         max_items: usize,
@@ -910,7 +946,7 @@ where
         B: StageInput<I>,
         for<'items> A: AccumulateItems<<&'items mut B as ChunkBuffer>::Item, Error = E>,
     {
-        let storage = &mut *self.buffer.storage;
+        let storage = self.buffer.storage_mut();
         let accumulator = &mut self.accumulator;
         storage.insert(input, |storage, _| -> Result<(), PushError<B::Error, E>> {
             let current = storage.len();
@@ -1295,7 +1331,8 @@ where
     }
 }
 
-impl<B, O, C, CS> Session<ArenaBuffer<'_, B>, OrderedAccumulator<O, C, CS, ByteAccounting>>
+impl<B, H: BorrowMut<B>, O, C, CS>
+    Session<WindowBuffer<B, H>, OrderedAccumulator<O, C, CS, ByteAccounting>>
 where
     B: Buffer + EstimateBufferMemory,
     for<'items> &'items mut B: ChunkBuffer,
@@ -1323,7 +1360,7 @@ where
         let key = self.accumulator.order.estimate_key_memory(input);
         let mut projected = self.accumulator.accounting.clone();
         projected.include_key(&key);
-        let storage = &mut *self.buffer.storage;
+        let storage = self.buffer.storage_mut();
         let accumulator = &mut self.accumulator;
         storage.insert(
             input,

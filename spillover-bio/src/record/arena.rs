@@ -5,29 +5,37 @@ use spillover::sorter::{
     Buffer, BufferError, BufferMemory, ChunkBuffer, EstimateBufferMemory, StageInput,
 };
 
-use super::{QualityPart, SeqRecordView, Unchecked, checked, checked_payload_len};
+use super::{QualityPart, ReadPair, SeqRecordView, Unchecked, checked, checked_payload_len};
 
 /// Reusable byte storage for arena-backed sequence record buffering.
 ///
-/// `SeqRecordArena` is storage, not a record type. It lets arena-backed sorter
-/// internals copy incoming record-shaped values into one reusable byte buffer for
-/// the current spill window, then use record metadata to borrow
-/// [`SeqRecordView`] values while flushing that window.
+/// Each read contributes its field bytes and one metadata entry. An external
+/// sorter stages a pair as one item, reserving space for both reads before
+/// appending either. An absent mate takes no space. The arena retains its
+/// allocations across spills and can be reused for another record shape.
 #[derive(Debug, Default)]
 pub struct SeqRecordArena {
     bytes: Vec<u8>,
     records: Vec<ArenaRecord>,
+    units: usize,
 }
 
 /// Storage viewed through the state of one active sort.
 #[derive(RefCastCustom)]
 #[repr(transparent)]
-pub struct Window<S = Unchecked> {
+pub struct Window<S = Unchecked, P = ()> {
     storage: SeqRecordArena,
-    state: PhantomData<S>,
+    state: PhantomData<(S, P)>,
 }
 
-impl<S> Window<S> {
+impl<S, P> Window<S, P> {
+    pub(crate) fn owned() -> Self {
+        Self {
+            storage: SeqRecordArena::new(),
+            state: PhantomData,
+        }
+    }
+
     // Pass the borrow directly to a Core builder, which clears it before use.
     #[ref_cast_custom]
     pub(crate) fn borrow(storage: &mut SeqRecordArena) -> &mut Self;
@@ -35,7 +43,9 @@ impl<S> Window<S> {
 
 #[derive(Debug, Clone, Copy)]
 struct ArenaRecord {
-    start: usize,
+    // Only the leading read in a frame can have a mate; its metadata follows
+    // immediately. A present mate may have no payload bytes.
+    has_mate: bool,
     name_len: usize,
     sequence_len: usize,
     quality_len: usize,
@@ -74,6 +84,7 @@ impl SeqRecordArena {
         Self {
             bytes: Vec::with_capacity(bytes),
             records: Vec::new(),
+            units: 0,
         }
     }
 
@@ -98,57 +109,139 @@ impl SeqRecordArena {
 
 impl Buffer for SeqRecordArena {
     fn len(&self) -> usize {
-        self.records.len()
+        self.units
     }
 }
 
-impl<S> Window<S> {
-    fn stage_captured<E, F, Output>(
-        &mut self,
-        name: &[u8],
-        sequence: &[u8],
-        quality: &[u8],
-        before: F,
-    ) -> Result<Output, E>
+struct Captured<'a> {
+    first: SeqRecordView<'a>,
+    second: Option<SeqRecordView<'a>>,
+}
+
+fn capture<R: QualityPart + ?Sized>(read: &R) -> SeqRecordView<'_> {
+    SeqRecordView::new(read.name(), read.sequence(), read.quality())
+}
+
+impl Captured<'_> {
+    fn lengths(&self, storage: &SeqRecordArena) -> Result<(usize, usize), BufferError> {
+        let mut bytes = storage.bytes.len();
+        for read in std::iter::once(&self.first).chain(self.second.iter()) {
+            bytes = checked_payload_len(
+                bytes,
+                read.name.len(),
+                read.sequence.len(),
+                read.quality.len(),
+            )?;
+        }
+        let reads = if self.second.is_some() { 2 } else { 1 };
+        let count = storage
+            .records
+            .len()
+            .checked_add(reads)
+            .ok_or(BufferError::CapacityOverflow)?;
+        Ok((bytes, count))
+    }
+}
+
+impl SeqRecordArena {
+    fn append(&mut self, read: SeqRecordView<'_>, has_mate: bool) {
+        self.bytes.extend_from_slice(read.name);
+        self.bytes.extend_from_slice(read.sequence);
+        self.bytes.extend_from_slice(read.quality);
+        self.records.push(ArenaRecord {
+            has_mate,
+            name_len: read.name.len(),
+            sequence_len: read.sequence.len(),
+            quality_len: read.quality.len(),
+        });
+    }
+}
+
+impl ArenaRecord {
+    const fn take<'a, S>(&self, bytes: &mut &'a [u8]) -> SeqRecordView<'a, S> {
+        let (name, rest) = bytes.split_at(self.name_len);
+        let (sequence, rest) = rest.split_at(self.sequence_len);
+        let (quality, rest) = rest.split_at(self.quality_len);
+        *bytes = rest;
+        SeqRecordView {
+            name,
+            sequence,
+            quality,
+            state: PhantomData,
+        }
+    }
+}
+
+impl<S, P> Window<S, P> {
+    fn views<'a, T>(
+        &'a self,
+        assemble: impl Fn(SeqRecordView<'a, S>, Option<SeqRecordView<'a, S>>) -> Option<T>,
+    ) -> Vec<T> {
+        let mut views = Vec::with_capacity(self.len());
+        let mut bytes = self.storage.bytes.as_slice();
+        let mut records = self.storage.records.iter();
+        while let Some(record) = records.next() {
+            // Admission commits metadata and bytes together, so the window
+            // contains only complete frames of the selected shape.
+            let first = record.take(&mut bytes);
+            let second = if record.has_mate {
+                let Some(mate) = records.next() else {
+                    break;
+                };
+                Some(mate.take(&mut bytes))
+            } else {
+                None
+            };
+            let Some(item) = assemble(first, second) else {
+                break;
+            };
+            views.push(item);
+        }
+        assert_eq!(views.len(), self.len(), "incomplete arena frame");
+        debug_assert!(bytes.is_empty());
+        views
+    }
+
+    fn reset(&mut self) {
+        self.storage.bytes.clear();
+        self.storage.records.clear();
+        self.storage.units = 0;
+    }
+}
+
+impl<S: 'static, P: 'static> Window<S, P>
+where
+    for<'a> &'a mut Self: ChunkBuffer,
+{
+    fn stage_captured<E, F, Output>(&mut self, unit: &Captured<'_>, before: F) -> Result<Output, E>
     where
         E: From<BufferError>,
         F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
     {
-        let payload = checked_payload_len(
-            self.storage.bytes.len(),
-            name.len(),
-            sequence.len(),
-            quality.len(),
-        )
-        .ok();
-        let count = self.storage.records.len().saturating_add(1);
-        let projection = self.memory_for_lengths(payload, count);
+        let next_count = self.len().saturating_add(1);
+        let lengths = unit.lengths(&self.storage).ok();
+        let projection = self.memory_for_lengths(lengths, next_count);
         let output = before(self, projection)?;
-        self.admit_captured(name, sequence, quality)?;
+        self.admit_captured(unit)?;
         Ok(output)
     }
 
-    fn admit_captured(
-        &mut self,
-        name: &[u8],
-        sequence: &[u8],
-        quality: &[u8],
-    ) -> Result<(), BufferError> {
-        let start = self.storage.bytes.len();
-        let payload_len = checked_payload_len(start, name.len(), sequence.len(), quality.len())?;
-        let item_count = self
-            .storage
-            .records
+    fn admit_captured(&mut self, unit: &Captured<'_>) -> Result<(), BufferError> {
+        // The callback may have spilled and cleared the previous window.
+        let (payload_len, record_count) = unit.lengths(&self.storage)?;
+        let units = self
             .len()
             .checked_add(1)
             .ok_or(BufferError::CapacityOverflow)?;
+        Layout::array::<<&mut Self as ChunkBuffer>::Item>(units)
+            .map_err(|_| BufferError::CapacityOverflow)?;
         let payload_target =
             growth_target(&self.storage.bytes, payload_len).ok_or(BufferError::CapacityOverflow)?;
-        let metadata_target = growth_target(&self.storage.records, item_count)
+        let metadata_target = growth_target(&self.storage.records, record_count)
             .ok_or(BufferError::CapacityOverflow)?;
         if payload_target > self.storage.bytes.capacity() {
             let additional = payload_target
-                .checked_sub(start)
+                .checked_sub(self.storage.bytes.len())
                 .ok_or(BufferError::CapacityOverflow)?;
             self.storage
                 .bytes
@@ -168,48 +261,27 @@ impl<S> Window<S> {
                 .try_reserve_exact(additional)
                 .map_err(BufferError::Reserve)?;
         }
-        self.storage.bytes.extend_from_slice(name);
-        self.storage.bytes.extend_from_slice(sequence);
-        self.storage.bytes.extend_from_slice(quality);
-        self.storage.records.push(ArenaRecord {
-            start,
-            name_len: name.len(),
-            sequence_len: sequence.len(),
-            quality_len: quality.len(),
-        });
+        // Both allocations can now hold the entire frame.
+        self.storage.append(unit.first, unit.second.is_some());
+        if let Some(second) = unit.second {
+            self.storage.append(second, false);
+        }
+        self.storage.units = units;
         Ok(())
     }
 
-    fn views(&self) -> Vec<SeqRecordView<'_, S>> {
-        let mut views = Vec::with_capacity(self.storage.records.len());
-        views.extend(self.storage.records.iter().map(|record| {
-            // Admission checks the complete length before appending these fields.
-            let (_, rest) = self.storage.bytes.split_at(record.start);
-            let (name, rest) = rest.split_at(record.name_len);
-            let (sequence, rest) = rest.split_at(record.sequence_len);
-            let (quality, _) = rest.split_at(record.quality_len);
-            SeqRecordView {
-                name,
-                sequence,
-                quality,
-                state: PhantomData,
-            }
-        }));
-        views
-    }
-
-    fn memory_for_lengths(&self, payload_bytes: Option<usize>, item_count: usize) -> BufferMemory {
+    fn memory_for_lengths(&self, lengths: Option<(usize, usize)>, units: usize) -> BufferMemory {
         let costs = (|| {
-            let payload_bytes = payload_bytes?;
+            let (payload_bytes, record_count) = lengths?;
             let payload_target = growth_target(&self.storage.bytes, payload_bytes)?;
-            let metadata_target = growth_target(&self.storage.records, item_count)?;
+            let metadata_target = growth_target(&self.storage.records, record_count)?;
             let metadata_item_bytes = std::mem::size_of::<ArenaRecord>();
             let metadata_before = self
                 .storage
                 .records
                 .len()
                 .checked_mul(metadata_item_bytes)?;
-            let metadata_after = item_count.checked_mul(metadata_item_bytes)?;
+            let metadata_after = record_count.checked_mul(metadata_item_bytes)?;
             let payload_storage = if payload_target > self.storage.bytes.capacity() {
                 self.storage.bytes.capacity().checked_add(payload_target)?
             } else {
@@ -233,17 +305,16 @@ impl<S> Window<S> {
             };
             let metadata_phase = payload_during_metadata.checked_add(metadata_storage)?;
             let insertion_peak_bytes = payload_phase.max(metadata_phase);
-            let view_bytes = Layout::array::<SeqRecordView<'_, S>>(item_count)
-                .ok()?
-                .size();
+            let views = Layout::array::<<&mut Self as ChunkBuffer>::Item>(units).ok()?;
+            let view_bytes = views.size();
             let spill_peak_bytes = payload_bytes
                 .checked_add(metadata_after)?
                 .checked_add(view_bytes)?;
             Some((insertion_peak_bytes, spill_peak_bytes))
         })();
         match costs {
-            Some((insertion, spill)) => BufferMemory::new(item_count, insertion, spill),
-            None => BufferMemory::new(item_count, usize::MAX, usize::MAX),
+            Some((insertion, spill)) => BufferMemory::new(units, insertion, spill),
+            None => BufferMemory::new(units, usize::MAX, usize::MAX),
         }
     }
 }
@@ -257,10 +328,14 @@ impl<R: QualityPart + ?Sized> StageInput<&R> for Window {
         E: From<Self::Error>,
         F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
     {
-        let name = record.name();
-        let sequence = record.sequence();
-        let quality = record.quality();
-        self.stage_captured(name, sequence, quality, before)
+        let first = capture(record);
+        self.stage_captured(
+            &Captured {
+                first,
+                second: None,
+            },
+            before,
+        )
     }
 }
 
@@ -277,32 +352,113 @@ impl<T: checked::State> StageInput<&SeqRecordView<'_, T>> for Window<T> {
         E: From<Self::Error>,
         F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
     {
-        self.stage_captured(record.name, record.sequence, record.quality, before)
+        let first = (*record).into_unchecked();
+        self.stage_captured(
+            &Captured {
+                first,
+                second: None,
+            },
+            before,
+        )
     }
 }
-impl<S> Buffer for Window<S> {
+
+impl<R: QualityPart> StageInput<&ReadPair<R>> for Window<Unchecked, ReadPair<()>> {
+    type Error = BufferError;
+    type Projection = BufferMemory;
+
+    fn insert<E, F, Output>(&mut self, pair: &ReadPair<R>, before: F) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+    {
+        let first = capture(pair.r1());
+        let second = Some(capture(pair.r2()));
+        self.stage_captured(&Captured { first, second }, before)
+    }
+}
+
+impl<R: QualityPart> StageInput<&ReadPair<R, Option<R>>>
+    for Window<Unchecked, ReadPair<(), Option<()>>>
+{
+    type Error = BufferError;
+    type Projection = BufferMemory;
+
+    fn insert<E, F, Output>(
+        &mut self,
+        pair: &ReadPair<R, Option<R>>,
+        before: F,
+    ) -> Result<Output, E>
+    where
+        E: From<Self::Error>,
+        F: FnOnce(&mut Self, BufferMemory) -> Result<Output, E>,
+    {
+        let first = capture(pair.r1());
+        let second = pair.r2().as_ref().map(capture);
+        self.stage_captured(&Captured { first, second }, before)
+    }
+}
+
+impl<S, P> Buffer for Window<S, P> {
     fn len(&self) -> usize {
         self.storage.len()
     }
 }
 
-impl<S> EstimateBufferMemory for Window<S> {
+impl<S: 'static, P: 'static> EstimateBufferMemory for Window<S, P>
+where
+    for<'a> &'a mut Self: ChunkBuffer,
+{
     fn memory(&self) -> BufferMemory {
-        self.memory_for_lengths(Some(self.storage.bytes.len()), self.storage.records.len())
+        self.memory_for_lengths(
+            Some((self.storage.bytes.len(), self.storage.records.len())),
+            self.len(),
+        )
     }
 }
 
-impl<'items, S: 'items> ChunkBuffer for &'items mut Window<S> {
-    type Item = SeqRecordView<'items, S>;
+impl<'a, S: 'a> ChunkBuffer for &'a mut Window<S> {
+    type Item = SeqRecordView<'a, S>;
     type Items = Vec<Self::Item>;
 
     fn items(self) -> Self::Items {
-        self.views()
+        self.views(|first, _| Some(first))
     }
 
     fn clear(self) {
-        self.storage.bytes.clear();
-        self.storage.records.clear();
+        self.reset();
+    }
+}
+
+impl<'a> ChunkBuffer for &'a mut Window<Unchecked, ReadPair<()>> {
+    type Item = ReadPair<SeqRecordView<'a>>;
+    type Items = Vec<Self::Item>;
+
+    fn items(self) -> Self::Items {
+        self.views(|first, second| {
+            let pair = ReadPair::from_mates(first, second?);
+            Some(pair)
+        })
+    }
+
+    fn clear(self) {
+        self.reset();
+    }
+}
+
+impl<'a> ChunkBuffer for &'a mut Window<Unchecked, ReadPair<(), Option<()>>> {
+    type Item = ReadPair<SeqRecordView<'a>, Option<SeqRecordView<'a>>>;
+    type Items = Vec<Self::Item>;
+
+    fn items(self) -> Self::Items {
+        self.views(|first, second| {
+            let pair = ReadPair::with_optional_mate(first, second);
+            Some(pair)
+        })
+    }
+
+    fn clear(self) {
+        self.reset();
     }
 }
 
@@ -428,7 +584,7 @@ mod tests {
         assert_eq!(result.expect("admission succeeds"), 42);
         assert_eq!(input.calls.get(), 3);
         assert_eq!(arena.len(), 1);
-        let views = arena.views();
+        let views = arena.items();
         assert_eq!(views[0].name(), b"n");
         assert_eq!(views[0].sequence(), b"AC");
     }
@@ -463,7 +619,7 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(arena.len(), 1);
         assert_eq!(arena.storage.byte_len(), 0);
-        assert_eq!(arena.views()[0], empty);
+        assert_eq!(arena.items()[0], empty);
         assert!(checked_payload_len(usize::MAX, 1, 0, 0).is_err());
     }
 
@@ -482,7 +638,7 @@ mod tests {
         assert_eq!(arena.len(), 2);
         assert_eq!(arena.storage.byte_len(), 20);
 
-        let views = arena.views();
+        let views = arena.items();
         let first_view = &views[0];
         assert_eq!(first_view.name(), b"r1");
         assert_eq!(first_view.sequence(), b"ACGT");
@@ -507,7 +663,7 @@ mod tests {
         result.expect("admit record");
         sequence.copy_from_slice(b"TGCA");
 
-        let views = arena.views();
+        let views = arena.items();
         assert_eq!(views[0].sequence(), b"ACGT");
     }
 
@@ -525,5 +681,77 @@ mod tests {
         assert!(arena.storage.is_empty());
         assert_eq!(arena.len(), 0);
         assert_eq!(arena.storage.capacity(), initial_capacity);
+    }
+
+    #[test]
+    fn optional_pair_admission_is_atomic_and_preserves_empty_mates() {
+        type OptionalPair = ReadPair<(), Option<()>>;
+        let mut window: Window<Unchecked, OptionalPair> = Window::owned();
+        let first = SeqRecordView::new(b"r1", b"AC", b"!!");
+        let empty = SeqRecordView::new(b"", b"", b"");
+        let orphan = ReadPair::with_optional_mate(empty, None);
+        let pair = ReadPair::with_optional_mate(first, Some(empty));
+        let admitted: Result<(), BufferError> = window.insert(&orphan, |_, _| Ok(()));
+        admitted.expect("admit orphan");
+
+        FAIL_METADATA_RESERVATION.set(true);
+        let failure: Result<(), BufferError> = window.insert(&pair, |_, projection| {
+            assert_eq!(projection.item_count(), 2);
+            Ok(())
+        });
+        assert!(matches!(failure, Err(BufferError::CapacityOverflow)));
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.storage.records.len(), 1);
+        assert!(window.storage.bytes.capacity() >= 6);
+        assert_eq!(window.storage.byte_len(), 0);
+        assert_eq!(window.items(), std::slice::from_ref(&orphan));
+
+        let admitted: Result<(), BufferError> = window.insert(&pair, |_, _| Ok(()));
+        admitted.expect("retry pair");
+        assert_eq!(window.len(), 2);
+        assert_eq!(window.storage.records.len(), 3);
+        let views = window.items();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views.first(), Some(&orphan));
+        assert_eq!(views.last(), Some(&pair));
+
+        let metadata = window.storage.records.as_ptr();
+        let bytes = window.storage.bytes.as_ptr();
+        let admitted: Result<(), BufferError> = window.insert(&pair, |window, projection| {
+            assert_eq!(projection.item_count(), 3);
+            window.clear();
+            Ok(())
+        });
+        admitted.expect("admit pair after clear");
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.storage.records.as_ptr(), metadata);
+        assert_eq!(window.storage.bytes.as_ptr(), bytes);
+        assert_eq!(window.items(), [pair]);
+    }
+
+    #[test]
+    fn required_pair_counts_one_item_and_captures_each_mate_once() {
+        let mut arena = SeqRecordArena::new();
+        let window: &mut Window<Unchecked, ReadPair<()>> = Window::borrow(&mut arena);
+        let first = CountedRecord {
+            calls: std::cell::Cell::new(0),
+        };
+        let second = CountedRecord {
+            calls: std::cell::Cell::new(0),
+        };
+        let pair = ReadPair::from_mates(first, second);
+        let admitted: Result<(), BufferError> = window.insert(&pair, |_, projection| {
+            assert_eq!(projection.item_count(), 1);
+            Ok(())
+        });
+        admitted.expect("admit required pair");
+
+        assert_eq!(pair.r1().calls.get(), 3);
+        assert_eq!(pair.r2().calls.get(), 3);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.storage.records.len(), 2);
+        assert_eq!(window.storage.byte_len(), 10);
+        let read = SeqRecordView::new(b"n", b"AC", b"!!");
+        assert_eq!(window.items(), [ReadPair::from_mates(read, read)]);
     }
 }
