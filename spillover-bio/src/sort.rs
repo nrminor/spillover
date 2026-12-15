@@ -5,38 +5,26 @@
 //! Bio selects merge strategies and compatible codecs and algorithms.
 //!
 //! Accelerated sequence orders compare packed sequence keys first, then
-//! raw sequence and quality bytes. Exact sequence ordering compares
-//! raw sequence bytes, then quality bytes.
+//! raw sequence bytes. Quality tiebreaking is explicit.
 //!
 //! The [`Builder`] is the main entry point for creating a sorter.
 
-use std::{fs::File, io::BufReader, marker::PhantomData};
-
-use dryice::{
-    DryIceWriter, NameCodec, QualityCodec, RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey,
-    SequenceCodec,
-};
-use get_size2::GetSize;
-use spillover::{
-    chunk::{ChunkSorter, Sequential},
-    codec::{Codec, CodecCursor, EncodeKeyedRun, EncodeRun, KeyedCodec},
-    compare::Compare,
-    dedup::{AdjacentDeduplicator, NoDedup},
-    key::{DeriveKey, KeyedOrder, SortKey},
-    merge::MergeConfig,
-    sorter::{
-        ByteLimit, HasOrder, ItemLimit, Keyed as CoreKeyed, NeedsOrder as CoreNeedsOrder,
-        Unkeyed as CoreUnkeyed,
-    },
-};
-
 use crate::{
-    codec::{DryIceCodec, KeyedDryIceCodec, PairCodec},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
-    record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView, dryice_view},
+    record::{QualityPart, SeqRecordParts, dryice_view},
 };
+use dryice::{DryIceWriter, NameCodec, QualityCodec, SequenceCodec};
+use spillover::{
+    chunk::ChunkSorter,
+    compare::Compare,
+    dedup::AdjacentDeduplicator,
+    key::{DeriveKey, EstimateKeyMemory, KeyMemory, KeyedOrder, SortKey},
+};
+use std::cmp::Ordering;
 
+mod builder;
+pub use builder::{AdmissionError, Builder, Checked, CompatibleWith};
 pub mod in_memory;
 mod pair;
 pub use pair::{
@@ -48,7 +36,6 @@ pub use pair::{
     PAIR_SEQUENCE_EXACT_ORDER, PairLengthsOrder, PairNameOrder, PairQualityOrder,
     PairSequenceExactOrder, PairSequenceOrder,
 };
-use sealed::{Framing, RunShape};
 
 /// Sort key that extracts sequence and quality as a tuple.
 ///
@@ -58,7 +45,7 @@ use sealed::{Framing, RunShape};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SequenceQualityKey;
 
-impl<R: SeqRecordParts> SortKey<R> for SequenceQualityKey {
+impl<R: QualityPart> SortKey<R> for SequenceQualityKey {
     type Key<'a>
         = (&'a [u8], &'a [u8])
     where
@@ -102,169 +89,75 @@ impl<R: SeqRecordParts> SortKey<R> for LengthKey {
     }
 }
 
-// ── Owned input and codec compatibility ──────────────────
-
-mod sealed {
-    /// Resolves codec type-state to a concrete [`crate::codec::DryIceCodec`].
-    /// `NeedsCodec` yields the raw (no-encoding) default;
-    /// `HasCodec` passes through the configured choice.
-    pub trait ResolveCodec {
-        type S: crate::codec::RunCompatibleWith<Self::Q, Self::N> + Copy + 'static;
-        type Q: dryice::QualityCodec<Retention = dryice::WithQuality> + Copy + 'static;
-        type N: dryice::NameCodec + Copy + 'static;
-
-        fn resolve(self) -> crate::codec::DryIceCodec<Self::S, Self::Q, Self::N>;
-    }
-
-    /// Selects native run framing when building a sorter.
-    pub struct Framing;
-
-    /// Maps an owned input, configured codec, and dedup mode to a run codec.
-    pub trait RunShape<I, C, D> {
-        type Codec;
-        fn frame(codec: C) -> Self::Codec;
-    }
-}
-
-/// Declares an order's owned input for a sorting configuration.
-///
-/// Bio supports [`SeqRecord`], [`ReadPair<SeqRecord>`], and optional-mate pairs as owned inputs.
-/// Comparison can remain generic
-/// over borrowed record representations using core's [`Compare`] and
-/// [`DeriveKey`] traits. Other owned shapes can use core's builder directly.
-///
-/// Grant compatibility for each supported base codec or for
-/// [`in_memory::InMemory`] when building an empty memory-only sorter:
-///
-/// ```
-/// use std::cmp::Ordering;
-/// use spillover::compare::Compare;
-/// use spillover_bio::{
-///     sort::CompatibleWith,
-///     Builder, DryIceCodec, SeqRecord, SeqRecordParts,
-/// };
-///
-/// struct QualityThenName;
-///
-/// impl<R: SeqRecordParts + ?Sized> Compare<R> for QualityThenName {
-///     fn compare(&self, left: &R, right: &R) -> Ordering {
-///         let quality = left.quality().cmp(right.quality());
-///         quality.then_with(|| left.name().cmp(right.name()))
-///     }
-/// }
-///
-/// impl CompatibleWith<DryIceCodec> for QualityThenName {
-///     type Input = SeqRecord;
-/// }
-///
-/// let mut sorter = Builder::new()
-///     .sort_by_unkeyed(QualityThenName)
-///     .codec(DryIceCodec::new())
-///     .max_buffer_items(1)
-///     .build();
-/// sorter.push(SeqRecord::new(b"read", b"A", b"!"))?;
-/// let collected: Result<Vec<SeqRecord>, _> = sorter.finish()?.collect();
-/// assert_eq!(collected?.len(), 1);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-/// A grant is not proof of ordering coherence. Extension authors must preserve
-/// comparisons through encoding, decoding, and intermediate merges. Delegating
-/// to a built-in order's grants does not establish those laws for another order.
-/// Granting just [`DryIceCodec`] conservatively accepts only raw sequence,
-/// quality, and name codecs. No universal raw-codec grant is implicit.
-///
-/// Changing an ungranted component is rejected at build:
-///
-/// ```compile_fail
-/// use std::cmp::Ordering;
-/// use spillover::compare::Compare;
-/// use spillover_bio::{
-///     sort::CompatibleWith,
-///     Builder, DryIceCodec, SeqRecord, SeqRecordParts,
-/// };
-///
-/// struct ByName;
-/// impl<R: SeqRecordParts + ?Sized> Compare<R> for ByName {
-///     fn compare(&self, left: &R, right: &R) -> Ordering {
-///         left.name().cmp(right.name())
-///     }
-/// }
-/// impl CompatibleWith<DryIceCodec> for ByName {
-///     type Input = SeqRecord;
-/// }
-/// let codec = DryIceCodec::new().omit_names();
-/// let _sorter = Builder::new()
-///     .sort_by_unkeyed(ByName)
-///     .codec(codec)
-///     .max_buffer_items(1)
-///     .build();
-/// ```
-///
-/// Sequence and quality encodings must also remain raw:
-///
-/// ```compile_fail
-/// # use std::cmp::Ordering;
-/// # use spillover::compare::Compare;
-/// # use spillover_bio::{sort::CompatibleWith, Builder, DryIceCodec, SeqRecord, SeqRecordParts};
-/// # struct ByName;
-/// # impl<R: SeqRecordParts + ?Sized> Compare<R> for ByName {
-/// #     fn compare(&self, left: &R, right: &R) -> Ordering { left.name().cmp(right.name()) }
-/// # }
-/// # impl CompatibleWith<DryIceCodec> for ByName { type Input = SeqRecord; }
-/// let codec = DryIceCodec::new().two_bit_lossy_n();
-/// let _sorter = Builder::new()
-///     .sort_by_unkeyed(ByName)
-///     .codec(codec)
-///     .max_buffer_items(1)
-///     .build();
-/// ```
-///
-/// ```compile_fail
-/// # use std::cmp::Ordering;
-/// # use spillover::compare::Compare;
-/// # use spillover_bio::{sort::CompatibleWith, Builder, DryIceCodec, SeqRecord, SeqRecordParts};
-/// # struct ByName;
-/// # impl<R: SeqRecordParts + ?Sized> Compare<R> for ByName {
-/// #     fn compare(&self, left: &R, right: &R) -> Ordering { left.name().cmp(right.name()) }
-/// # }
-/// # impl CompatibleWith<DryIceCodec> for ByName { type Input = SeqRecord; }
-/// let codec = DryIceCodec::new().binned_quality();
-/// let _sorter = Builder::new()
-///     .sort_by_unkeyed(ByName)
-///     .codec(codec)
-///     .max_buffer_items(1)
-///     .build();
-/// ```
-pub trait CompatibleWith<C> {
-    /// Canonical owned item for this configuration.
-    type Input;
-}
-
 // ── Keyed sort orders ────────────────────────────────────
 
-/// Sort by nucleotide sequence with quality tiebreaker,
-/// using a 2-bit packed key of width N bytes (N×4 bases).
-///
-/// For most users, the convenience aliases are easier:
-/// [`ILLUMINA_ORDER`], [`PAIRED_END_ORDER`], [`LONG_READ_ORDER`].
+/// Compare packed sequence prefixes, then complete sequence bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct SequenceOrder<const N: usize>;
 
 impl<const N: usize, R: SeqRecordParts + ?Sized> Compare<R> for SequenceOrder<N> {
-    fn compare(&self, a: &R, b: &R) -> std::cmp::Ordering {
-        PackedSequenceKey::<N>::from_sequence(a.sequence())
-            .cmp(&PackedSequenceKey::<N>::from_sequence(b.sequence()))
-            .then_with(|| a.sequence().cmp(b.sequence()))
-            .then_with(|| a.quality().cmp(b.quality()))
+    fn compare(&self, a: &R, b: &R) -> Ordering {
+        let left = self.derive_key(a);
+        let right = self.derive_key(b);
+        self.compare_keys(&left, &right)
+            .then_with(|| UnkeyedSequenceOrder.compare(a, b))
     }
 }
 
 impl<const N: usize> SequenceOrder<N> {
-    /// Switch to exact raw sequence-then-quality ordering
-    /// without record key acceleration.
+    /// Compare quality bytes only when the complete sequences match.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
+    }
+
+    /// Compare complete sequence bytes without a packed prefix.
     #[must_use]
     pub const fn unkeyed(self) -> UnkeyedSequenceOrder {
         UnkeyedSequenceOrder
+    }
+}
+
+/// Refine a built-in sequence order by quality. Construct via `then_by_quality()`.
+#[derive(Debug, Clone, Copy)]
+pub struct ThenQuality<O>(O);
+
+impl<const N: usize> ThenQuality<SequenceOrder<N>> {
+    /// Remove the packed prefix while retaining the quality tiebreak.
+    #[must_use]
+    pub const fn unkeyed(self) -> ThenQuality<UnkeyedSequenceOrder> {
+        self.0.unkeyed().then_by_quality()
+    }
+}
+
+impl<O, R: QualityPart + ?Sized> Compare<R> for ThenQuality<O>
+where
+    O: Compare<R>,
+{
+    fn compare(&self, a: &R, b: &R) -> Ordering {
+        self.0
+            .compare(a, b)
+            .then_with(|| a.quality().cmp(b.quality()))
+    }
+}
+
+impl<O: KeyedOrder> KeyedOrder for ThenQuality<O> {
+    type StoredKey = O::StoredKey;
+
+    fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
+        self.0.compare_keys(left, right)
+    }
+}
+
+impl<R: ?Sized, O: DeriveKey<R>> DeriveKey<R> for ThenQuality<O> {
+    fn derive_key(&self, item: &R) -> Self::StoredKey {
+        self.0.derive_key(item)
+    }
+}
+
+impl<R: ?Sized, O: EstimateKeyMemory<R>> EstimateKeyMemory<R> for ThenQuality<O> {
+    fn estimate_key_memory(&self, item: &R) -> KeyMemory {
+        self.0.estimate_key_memory(item)
     }
 }
 
@@ -377,24 +270,32 @@ impl<R: SeqRecordParts + ?Sized> spillover::key::EstimateKeyMemory<R> for Length
     }
 }
 
-impl<const N: usize, R: SeqRecordParts> ChunkSorter<R, SequenceOrder<N>> for RadixThenRefine<N> {
-    fn sort(&self, chunk: &mut [R], cmp: &SequenceOrder<N>) {
+// Radix partitioning requires an ascending packed prefix of the same width.
+trait AscendingPacked<const N: usize> {}
+impl<const N: usize> AscendingPacked<N> for SequenceOrder<N> {}
+impl<const N: usize> AscendingPacked<N> for ThenQuality<SequenceOrder<N>> {}
+
+impl<const N: usize, R: SeqRecordParts, O> ChunkSorter<R, O> for RadixThenRefine<N>
+where
+    O: AscendingPacked<N> + Compare<R>,
+{
+    fn sort(&self, chunk: &mut [R], cmp: &O) {
         Self::sort_impl(chunk, &|left, right| cmp.compare(left, right));
     }
 }
 
-impl<'a, const N: usize, I>
+impl<'a, const N: usize, I, O>
     ChunkSorter<
         spillover::key::Keyed<usize, PackedSequenceKey<N>>,
-        spillover::key::KeyedEntryCompare<'a, I, SequenceOrder<N>>,
+        spillover::key::KeyedEntryCompare<'a, I, O>,
     > for RadixThenRefine<N>
 where
-    SequenceOrder<N>: Compare<I>,
+    O: AscendingPacked<N> + KeyedOrder<StoredKey = PackedSequenceKey<N>> + Compare<I>,
 {
     fn sort(
         &self,
         entries: &mut [spillover::key::Keyed<usize, PackedSequenceKey<N>>],
-        cmp: &spillover::key::KeyedEntryCompare<'a, I, SequenceOrder<N>>,
+        cmp: &spillover::key::KeyedEntryCompare<'a, I, O>,
     ) {
         crate::radix::sort_entries(entries, 0, &|entry| entry.stored_key(), &|left, right| {
             cmp.compare(left, right)
@@ -408,11 +309,17 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct UnkeyedSequenceOrder;
 
+impl UnkeyedSequenceOrder {
+    /// Compare quality bytes when the sequences match.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
+    }
+}
+
 impl<R: SeqRecordParts + ?Sized> Compare<R> for UnkeyedSequenceOrder {
-    fn compare(&self, a: &R, b: &R) -> std::cmp::Ordering {
-        a.sequence()
-            .cmp(b.sequence())
-            .then_with(|| a.quality().cmp(b.quality()))
+    fn compare(&self, a: &R, b: &R) -> Ordering {
+        a.sequence().cmp(b.sequence())
     }
 }
 
@@ -447,104 +354,6 @@ impl<R: SeqRecordParts + ?Sized> Compare<R> for UnkeyedLengthOrder {
 /// ```
 pub use spillover::compare::Reverse;
 
-impl<O: CompatibleWith<C>, C> CompatibleWith<C> for Reverse<O> {
-    type Input = <O as CompatibleWith<C>>::Input;
-}
-
-macro_rules! existing_codec_choices {
-    ($($order:ty),+ $(,)?) => {$(
-        impl<S, Q, N> CompatibleWith<DryIceCodec<S, Q, N>> for $order
-        where
-            S: SequenceCodec + Copy + 'static,
-            Q: QualityCodec + Copy + 'static,
-            N: NameCodec + Copy + 'static,
-        {
-            type Input = SeqRecord;
-        }
-    )+};
-}
-
-existing_codec_choices!(NameOrder, LengthOrder, UnkeyedNameOrder, UnkeyedLengthOrder);
-
-impl<const WIDTH: usize, S, Q, N> CompatibleWith<DryIceCodec<S, Q, N>> for SequenceOrder<WIDTH>
-where
-    S: SequenceCodec + Copy + 'static,
-    Q: QualityCodec + Copy + 'static,
-    N: NameCodec + Copy + 'static,
-{
-    type Input = SeqRecord;
-}
-
-impl<N: NameCodec + Copy + 'static> CompatibleWith<DryIceCodec<RawAsciiCodec, RawQualityCodec, N>>
-    for UnkeyedSequenceOrder
-{
-    type Input = SeqRecord;
-}
-
-macro_rules! raw_pair_orders {
-    ($($order:ty),+ $(,)?) => {$(
-        impl CompatibleWith<DryIceCodec> for $order {
-            type Input = ReadPair<SeqRecord>;
-        }
-        impl CompatibleWith<in_memory::InMemory> for $order {
-            type Input = ReadPair<SeqRecord>;
-        }
-    )+};
-}
-
-raw_pair_orders!(
-    PairSequenceExactOrder,
-    PairNameOrder,
-    PairQualityOrder,
-    PairLengthsOrder
-);
-
-impl<const N: usize> CompatibleWith<DryIceCodec> for PairSequenceOrder<N> {
-    type Input = ReadPair<SeqRecord>;
-}
-
-impl<const N: usize> CompatibleWith<in_memory::InMemory> for PairSequenceOrder<N> {
-    type Input = ReadPair<SeqRecord>;
-}
-
-macro_rules! memory_single_orders {
-    ($($order:ty),+ $(,)?) => {$(
-        impl CompatibleWith<in_memory::InMemory> for $order {
-            type Input = SeqRecord;
-        }
-    )+};
-}
-
-memory_single_orders!(
-    NameOrder,
-    LengthOrder,
-    UnkeyedNameOrder,
-    UnkeyedLengthOrder,
-    UnkeyedSequenceOrder
-);
-
-impl<const N: usize> CompatibleWith<in_memory::InMemory> for SequenceOrder<N> {
-    type Input = SeqRecord;
-}
-macro_rules! memory_orphan_orders {
-    ($($order:ty),+ $(,)?) => {$(
-        impl CompatibleWith<in_memory::InMemory> for $order {
-            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-        }
-    )+};
-}
-
-memory_orphan_orders!(
-    OrphanPairSequenceExactOrder,
-    OrphanPairNameOrder,
-    OrphanPairQualityOrder,
-    OrphanPairLengthsOrder
-);
-
-impl<const N: usize> CompatibleWith<in_memory::InMemory> for OrphanPairSequenceOrder<N> {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-}
-
 // ── Convenience aliases ──────────────────────────────────
 
 /// Sequence sort with 38-byte key (152 bases, covers 150bp Illumina).
@@ -563,6 +372,71 @@ pub const NAME_ORDER: NameOrder = NameOrder;
 pub const LENGTH_ORDER: LengthOrder = LengthOrder;
 
 // ── Builder ──────────────────────────────────────────────
+
+/// Retain just the previous name or sequence for adjacent deduplication.
+///
+/// Works for both FASTA and FASTQ. Equal records must be contiguous for
+/// deduplication to be global. The retained bytes are outside the spill budget.
+#[derive(Debug)]
+pub struct FieldDedup {
+    field: Field,
+    previous: Option<Vec<u8>>,
+}
+
+#[derive(Debug)]
+enum Field {
+    Name,
+    Sequence,
+}
+
+impl FieldDedup {
+    /// Compare complete record names.
+    #[must_use]
+    pub const fn by_name() -> Self {
+        Self {
+            field: Field::Name,
+            previous: None,
+        }
+    }
+
+    /// Compare sequence bytes without inspecting qualities.
+    #[must_use]
+    pub const fn by_sequence() -> Self {
+        Self {
+            field: Field::Sequence,
+            previous: None,
+        }
+    }
+
+    fn selected<'a, R: SeqRecordParts + ?Sized>(&self, record: &'a R) -> &'a [u8] {
+        match self.field {
+            Field::Name => record.name(),
+            Field::Sequence => record.sequence(),
+        }
+    }
+}
+
+impl<R: SeqRecordParts + ?Sized> AdjacentDeduplicator<R> for FieldDedup {
+    type Representative = Vec<u8>;
+
+    fn matches(&self, current: &R) -> bool {
+        self.previous.as_deref() == Some(self.selected(current))
+    }
+
+    fn capture(&self, record: &R) -> Vec<u8> {
+        self.selected(record).to_vec()
+    }
+
+    fn replace(&mut self, representative: Vec<u8>) {
+        self.previous = Some(representative);
+    }
+
+    fn update(&mut self, record: &R) {
+        let bytes = self.selected(record);
+        let previous = self.previous.get_or_insert_with(Vec::new);
+        bytes.clone_into(previous);
+    }
+}
 
 /// Post-merge adjacent deduplication, applied through Core's [`AdjacentDeduplicator`].
 ///
@@ -625,7 +499,7 @@ pub struct RecordRepresentative {
 }
 
 impl RecordRepresentative {
-    fn copy_from<R: SeqRecordParts + ?Sized>(&mut self, record: &R) {
+    fn copy_from<R: QualityPart + ?Sized>(&mut self, record: &R) {
         let name = record.name();
         let sequence = record.sequence();
         let quality = record.quality();
@@ -658,7 +532,8 @@ impl SeqRecordParts for RecordRepresentative {
         let (sequence, _) = rest.split_at(self.sequence_len);
         sequence
     }
-
+}
+impl QualityPart for RecordRepresentative {
     fn quality(&self) -> &[u8] {
         let (_, rest) = self.bytes.split_at(self.name_len);
         let (_, quality) = rest.split_at(self.sequence_len);
@@ -666,7 +541,7 @@ impl SeqRecordParts for RecordRepresentative {
     }
 }
 
-impl<R: SeqRecordParts + ?Sized> AdjacentDeduplicator<R> for RecordDedup {
+impl<R: QualityPart + ?Sized> AdjacentDeduplicator<R> for RecordDedup {
     type Representative = RecordRepresentative;
 
     fn matches(&self, current: &R) -> bool {
@@ -699,210 +574,6 @@ impl<R: SeqRecordParts + ?Sized> AdjacentDeduplicator<R> for RecordDedup {
     }
 }
 
-/// Builder marker: no codec chosen yet.
-pub struct NeedsCodec;
-/// Builder marker: codec has been chosen.
-pub struct HasCodec<S, Q, N>(DryIceCodec<S, Q, N>);
-
-/// Builder marker: use the default owned-record buffer.
-pub struct OwnedStorage;
-
-/// Builder marker: use caller-provided arena storage for the spill window.
-pub struct ArenaStorage<'a> {
-    arena: &'a mut SeqRecordArena,
-}
-
-/// Default memory budget when `.measured_budget()` is not called:
-/// 1 GiB.
-const DEFAULT_BUDGET: usize = 1 << 30;
-
-// ── Sealed trait impls for default resolution ────────────
-
-impl sealed::ResolveCodec for NeedsCodec {
-    type S = RawAsciiCodec;
-    type Q = RawQualityCodec;
-    type N = RawNameCodec;
-
-    fn resolve(self) -> DryIceCodec {
-        DryIceCodec::new()
-    }
-}
-
-impl<S, Q, N> sealed::ResolveCodec for HasCodec<S, Q, N>
-where
-    S: crate::codec::RunCompatibleWith<Q, N> + Copy + 'static,
-    Q: QualityCodec<Retention = dryice::WithQuality> + Copy + 'static,
-    N: NameCodec + Copy + 'static,
-{
-    type S = S;
-    type Q = Q;
-    type N = N;
-
-    fn resolve(self) -> DryIceCodec<S, Q, N> {
-        self.0
-    }
-}
-
-impl<C, D> RunShape<SeqRecord, C, D> for Framing {
-    type Codec = C;
-
-    fn frame(codec: C) -> C {
-        codec
-    }
-}
-
-impl<S, Q, N> RunShape<ReadPair<SeqRecord>, DryIceCodec<S, Q, N>, NoDedup> for Framing {
-    type Codec = PairCodec<DryIceCodec<S, Q, N>>;
-
-    fn frame(codec: DryIceCodec<S, Q, N>) -> Self::Codec {
-        PairCodec::new(codec)
-    }
-}
-
-impl<K, S, Q, N> RunShape<ReadPair<SeqRecord>, KeyedDryIceCodec<K, S, Q, N>, NoDedup> for Framing {
-    type Codec = PairCodec<KeyedDryIceCodec<K, S, Q, N>>;
-
-    fn frame(codec: KeyedDryIceCodec<K, S, Q, N>) -> Self::Codec {
-        PairCodec::new(codec)
-    }
-}
-/// Builder for configuring a genomics-oriented external sorter.
-///
-/// Optional-mate pairs reject single-record deduplication:
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
-/// let _ = Builder::new().sort_by(ILLUMINA_ORPHAN_PAIR_ORDER).dedup_by_name().build();
-/// ```
-///
-/// Optional-mate pairs cannot use single-record arena storage:
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, SeqRecordArena, sort::ORPHAN_PAIR_NAME_ORDER};
-/// let mut arena = SeqRecordArena::new();
-/// let _ = Builder::new().sort_by_unkeyed(ORPHAN_PAIR_NAME_ORDER).arena(&mut arena).build();
-/// ```
-///
-/// Built sorters are Core sorters: owned ingress accepts the order's
-/// [`CompatibleWith::Input`] (`SeqRecord`, a pair, or an optional-mate pair), and
-/// arena ingress can use [`SeqRecordView`]. Convert other owned inputs explicitly
-/// before pushing; normalize parser records to views for measured keyed arenas.
-/// Final output supports owned iteration or Core's `items().try_for_each(...)`
-/// borrowed traversal. Bio supplies codec compatibility and deduplication, not another
-/// sorter lifecycle.
-///
-/// Only a sort order is required — everything else has sensible
-/// defaults:
-///
-/// ```ignore
-/// let mut sorter = Builder::new()
-///     .sort_by_illumina()
-///     .build();
-/// ```
-///
-/// Defaults: raw (uncompressed) dryice codec, 1 GiB memory budget,
-/// and sequential comparison sorting. The Illumina, paired-end,
-/// and long-read convenience methods select radix chunk sorting for
-/// their compatible accelerated sequence orders.
-///
-/// Deduplication is disabled by default. Selecting a `dedup_by_*` method
-/// changes the builder's concrete type to carry [`RecordDedup`]; selecting
-/// another dedup mode replaces the previous choice. Conditional configuration
-/// must therefore branch before building rather than reassign an enabled
-/// builder into a variable holding the default type.
-///
-/// Pair sorting preserves whole pairs and duplicates. The single-record dedup
-/// selectors and arena storage are not supported for pairs, regardless of
-/// configuration order:
-///
-/// ```compile_fail
-/// use spillover_bio::Builder;
-/// let _sorter = Builder::new().dedup_by_name().sort_by_pair_name().build();
-/// ```
-///
-/// ```compile_fail
-/// use spillover_bio::Builder;
-/// let _sorter = Builder::new().sort_by_pair_name().dedup_by_name().build();
-/// ```
-///
-/// ```compile_fail
-/// use spillover_bio::Builder;
-/// let _sorter = Builder::new().dedup_by_sequence().sort_by_illumina_pairs().build();
-/// ```
-///
-/// ```compile_fail
-/// use spillover_bio::Builder;
-/// let _sorter = Builder::new().sort_by_illumina_pairs().dedup_by_sequence_and_quality().build();
-/// ```
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, SeqRecordArena};
-/// let mut arena = SeqRecordArena::new();
-/// let _sorter = Builder::new().arena(&mut arena).sort_by_pair_name().build();
-/// ```
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, SeqRecordArena};
-/// let mut arena = SeqRecordArena::new();
-/// let _sorter = Builder::new().sort_by_illumina_pairs().arena(&mut arena).build();
-/// ```
-///
-/// Pair input cannot be replaced by a single read:
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, SeqRecord};
-/// let mut sorter = Builder::new().sort_by_pair_name().build();
-/// sorter.push(SeqRecord::new(b"r1", b"A", b"!")).unwrap();
-/// ```
-///
-/// Built-in pair orders initially require raw encodings for all fields:
-///
-/// ```compile_fail
-/// use spillover_bio::{Builder, DryIceCodec};
-/// let codec = DryIceCodec::new().omit_quality();
-/// let _sorter = Builder::new().sort_by_pair_sequence_exact().codec(codec).build();
-/// ```
-///
-/// Override any default with the corresponding builder method:
-///
-/// ```ignore
-/// let mut sorter = Builder::new()
-///     .sort_by_paired_end()
-///     .codec(DryIceCodec::new().two_bit_exact().binned_quality())
-///     .measured_budget(4 * 1024 * 1024 * 1024)
-///     .sort_with_sequential()
-///     .dedup_by_sequence()
-///     .build();
-/// ```
-///
-/// For high-duplicate datasets, consider using an external bloom
-/// filter in your ingest path to skip likely-duplicate records
-/// before they enter the sort pipeline. This can reduce memory
-/// usage, disk I/O, and merge work:
-///
-/// ```ignore
-/// let mut bloom = fastbloom::BloomFilter::with_false_pos(0.001)
-///     .expected_items(10_000_000);
-///
-/// for record in records {
-///     if !bloom.contains(record.sequence()) {
-///         bloom.insert(record.sequence());
-///         sorter.push(record)?;
-///     }
-/// }
-/// ```
-pub struct Builder<Core = InitialCore, C = NeedsCodec, S = OwnedStorage, M = ()> {
-    core: Core,
-    codec: C,
-    storage: S,
-    mode: PhantomData<fn() -> M>,
-}
-
-type CoreBuilder<SK, L, CS, D> =
-    spillover::sorter::Builder<SK, spillover::sorter::NeedsCodec, L, (), D, CS>;
-type OrderedCore<O, L, CS, D> = CoreBuilder<HasOrder<O>, L, CS, D>;
-type InitialCore = CoreBuilder<CoreNeedsOrder, ByteLimit, Sequential, NoDedup>;
-
 /// Finalized stream of sorted sequence records with explicit deduplication.
 ///
 /// `SortedRecordStream` owns the sorted output source after a sorter has
@@ -910,7 +581,7 @@ type InitialCore = CoreBuilder<CoreNeedsOrder, ByteLimit, Sequential, NoDedup>;
 /// ordinary `.collect()` callsites continue to work.
 /// Core wraps this adapter in [`spillover::Sorted`]. Its borrowed traversal uses
 /// the same deduplication history as owned iteration.
-/// Default builder output instead uses [`NoDedup`] and preserves all records.
+/// Default builder output instead uses [`spillover::dedup::NoDedup`] and preserves all records.
 pub type SortedRecordStream<I> = spillover::dedup::Deduplicated<I, RecordDedup>;
 
 /// Destination for sequence records produced by a sorted stream.
@@ -928,7 +599,7 @@ pub trait SeqRecordSink {
     ///
     /// Returns an error if the destination rejects the record or fails while
     /// writing it.
-    fn write_record<R: SeqRecordParts + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error>;
+    fn write_record<R: QualityPart + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error>;
 }
 
 impl<W, S, Q, N> SeqRecordSink for DryIceWriter<W, S, Q, N, dryice::NoRecordKey>
@@ -940,578 +611,9 @@ where
 {
     type Error = dryice::DryIceError;
 
-    fn write_record<R: SeqRecordParts + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error> {
+    fn write_record<R: QualityPart + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error> {
         let view = dryice_view(record)?;
         self.write_record(view)
-    }
-}
-
-impl Builder {
-    /// Start building a sorter with a default 1 GiB measured byte budget.
-    ///
-    /// Later limit settings replace this default; the last setting wins.
-    #[must_use]
-    pub fn new() -> Self {
-        let limit = ByteLimit::new(DEFAULT_BUDGET);
-        let core = spillover::sorter::Builder::for_order().byte_limit(limit);
-        Self {
-            core,
-            codec: NeedsCodec,
-            storage: OwnedStorage,
-            mode: PhantomData,
-        }
-    }
-}
-
-impl Default for Builder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// Sort order selection.
-
-impl<Core, C, M> Builder<Core, C, OwnedStorage, M> {
-    /// Use caller-provided arena storage for the active spill window.
-    #[must_use]
-    pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<Core, C, ArenaStorage<'_>, M> {
-        Builder {
-            codec: self.codec,
-            core: self.core,
-            storage: ArenaStorage { arena },
-            mode: self.mode,
-        }
-    }
-}
-
-impl<C, L, CS, D, S> Builder<CoreBuilder<CoreNeedsOrder, L, CS, D>, C, S> {
-    /// Set a keyed sort order (merge compares record keys).
-    #[must_use]
-    pub fn sort_by<O: KeyedOrder>(
-        self,
-        order: O,
-    ) -> Builder<OrderedCore<O, L, CS, D>, C, S, CoreKeyed> {
-        self.map_core(|core| core.select_order(order))
-    }
-
-    /// Set an unkeyed sort order (merge deserializes full records).
-    #[must_use]
-    pub fn sort_by_unkeyed<O>(
-        self,
-        order: O,
-    ) -> Builder<OrderedCore<O, L, CS, D>, C, S, CoreUnkeyed> {
-        self.map_core(|core| core.select_order(order))
-    }
-
-    /// Sort by sequence (Illumina 150bp, 38-byte packed key).
-    /// Defaults to radix sort for the chunk sorting engine.
-    #[must_use]
-    pub fn sort_by_illumina(
-        self,
-    ) -> Builder<OrderedCore<SequenceOrder<38>, L, RadixThenRefine<38>, D>, C, S, CoreKeyed> {
-        self.sort_by(ILLUMINA_ORDER)
-            .chunk_sort(RadixThenRefine::<38>)
-    }
-
-    /// Sort by exact raw sequence bytes, then raw quality bytes.
-    /// This order requires raw sequence and quality codecs; the name codec may vary.
-    ///
-    /// This uses the unkeyed sequence order rather than the accelerated
-    /// packed-key order used by [`Self::sort_by_illumina`]. It also selects the
-    /// sequential comparator-based chunk sorter, even if a chunk sorter was
-    /// configured earlier on the builder, because packed-key radix sorting is not
-    /// compatible with exact raw sequence ordering.
-    ///
-    /// ```compile_fail
-    /// use spillover_bio::{Builder, DryIceCodec};
-    ///
-    /// let codec = DryIceCodec::new().two_bit_lossy_n();
-    /// let _sorter = Builder::new().sort_by_sequence_exact().codec(codec).build();
-    /// ```
-    #[must_use]
-    pub fn sort_by_sequence_exact(
-        self,
-    ) -> Builder<OrderedCore<UnkeyedSequenceOrder, L, Sequential, D>, C, S, CoreUnkeyed> {
-        self.sort_by_unkeyed(UnkeyedSequenceOrder)
-            .sort_with_sequential()
-    }
-
-    /// Sort by sequence (250bp paired-end, 64-byte packed key).
-    /// Defaults to radix sort for the chunk sorting engine.
-    #[must_use]
-    pub fn sort_by_paired_end(
-        self,
-    ) -> Builder<OrderedCore<SequenceOrder<64>, L, RadixThenRefine<64>, D>, C, S, CoreKeyed> {
-        self.sort_by(PAIRED_END_ORDER)
-            .chunk_sort(RadixThenRefine::<64>)
-    }
-
-    /// Sort by sequence (long reads, 128-byte prefix key).
-    /// Defaults to radix sort for the chunk sorting engine.
-    #[must_use]
-    pub fn sort_by_long_read(
-        self,
-    ) -> Builder<OrderedCore<SequenceOrder<128>, L, RadixThenRefine<128>, D>, C, S, CoreKeyed> {
-        self.sort_by(LONG_READ_ORDER)
-            .chunk_sort(RadixThenRefine::<128>)
-    }
-
-    /// Sort by record name.
-    #[must_use]
-    pub fn sort_by_name(self) -> Builder<OrderedCore<NameOrder, L, CS, D>, C, S, CoreKeyed> {
-        self.sort_by(NAME_ORDER)
-    }
-
-    /// Sort by sequence length.
-    #[must_use]
-    pub fn sort_by_length(self) -> Builder<OrderedCore<LengthOrder, L, CS, D>, C, S, CoreKeyed> {
-        self.sort_by(LENGTH_ORDER)
-    }
-
-    /// Sort whole read pairs using a 38-byte R1 key, then exact pair refinement.
-    ///
-    /// Selects [`Sequential`] chunk sorting. Unlike [`Self::sort_by_paired_end`],
-    /// each item is a complete [`ReadPair`], not an individual read.
-    #[must_use]
-    pub fn sort_by_illumina_pairs(
-        self,
-    ) -> Builder<OrderedCore<PairSequenceOrder<38>, L, Sequential, D>, C, S, CoreKeyed> {
-        self.sort_by(ILLUMINA_PAIR_ORDER).sort_with_sequential()
-    }
-
-    /// Sort whole pairs by both sequences, both qualities, then both names.
-    ///
-    /// Selects [`Sequential`] chunk sorting and requires raw encoding.
-    #[must_use]
-    pub fn sort_by_pair_sequence_exact(
-        self,
-    ) -> Builder<OrderedCore<PairSequenceExactOrder, L, Sequential, D>, C, S, CoreUnkeyed> {
-        self.sort_by_unkeyed(PAIR_SEQUENCE_EXACT_ORDER)
-            .sort_with_sequential()
-    }
-
-    /// Sort whole pairs by R1 name, then R2 name, without deriving keys.
-    #[must_use]
-    pub fn sort_by_pair_name(
-        self,
-    ) -> Builder<OrderedCore<PairNameOrder, L, CS, D>, C, S, CoreUnkeyed> {
-        self.sort_by_unkeyed(PAIR_NAME_ORDER)
-    }
-}
-
-// Codec selection.
-
-impl<Core, St, M> Builder<Core, NeedsCodec, St, M> {
-    /// Set the dryice codec for temporary file encoding.
-    #[must_use]
-    pub fn codec<S, Q, N>(
-        self,
-        codec: DryIceCodec<S, Q, N>,
-    ) -> Builder<Core, HasCodec<S, Q, N>, St, M> {
-        Builder {
-            codec: HasCodec(codec),
-            core: self.core,
-            storage: self.storage,
-            mode: self.mode,
-        }
-    }
-}
-
-// Flush strategy selection.
-
-impl<SK, C, L, CS, D, S, M> Builder<CoreBuilder<SK, L, CS, D>, C, S, M> {
-    /// Set a byte budget for modeled active-window and initial-spill memory.
-    ///
-    /// Replaces any previous item or byte limit. The final configuration must
-    /// provide the applicable storage, key, and algorithm memory estimates.
-    ///
-    /// An algorithm without memory estimation cannot use a final byte budget:
-    ///
-    /// ```compile_fail
-    /// use spillover::{chunk::ChunkSorter, compare::Compare};
-    /// use spillover_bio::Builder;
-    ///
-    /// struct CountOnly;
-    /// impl<T, O: Compare<T>> ChunkSorter<T, O> for CountOnly {
-    ///     fn sort(&self, records: &mut [T], order: &O) {
-    ///         records.sort_unstable_by(|left, right| order.compare(left, right));
-    ///     }
-    /// }
-    ///
-    /// let _sorter = Builder::new()
-    ///     .sort_by_name()
-    ///     .chunk_sort(CountOnly)
-    ///     .max_buffer_items(1)
-    ///     .measured_budget(1024)
-    ///     .build();
-    /// ```
-    #[must_use]
-    pub fn measured_budget(
-        self,
-        budget: usize,
-    ) -> Builder<CoreBuilder<SK, ByteLimit, CS, D>, C, S, M> {
-        let limit = ByteLimit::new(budget);
-        self.map_core(|core| core.byte_limit(limit))
-    }
-
-    /// Flush when the buffer reaches `max_items` records.
-    ///
-    /// Replaces any previous item or byte limit, including the default byte
-    /// budget. An item-limited sorter does not require memory estimates.
-    #[must_use]
-    pub fn max_buffer_items(
-        self,
-        max_items: usize,
-    ) -> Builder<CoreBuilder<SK, ItemLimit, CS, D>, C, S, M> {
-        let limit = ItemLimit::new(max_items);
-        self.map_core(|core| core.item_limit(limit))
-    }
-}
-
-impl<Core, C, S, M> Builder<Core, C, S, M> {
-    fn map_core<NextCore, NextMode>(
-        self,
-        update: impl FnOnce(Core) -> NextCore,
-    ) -> Builder<NextCore, C, S, NextMode> {
-        let core = update(self.core);
-        Builder {
-            core,
-            codec: self.codec,
-            storage: self.storage,
-            mode: PhantomData,
-        }
-    }
-}
-
-impl<SK, C, L, CS, D, S, M> Builder<CoreBuilder<SK, L, CS, D>, C, S, M> {
-    /// Deduplicate adjacent records with identical names.
-    #[must_use]
-    pub fn dedup_by_name(self) -> Builder<CoreBuilder<SK, L, CS, RecordDedup>, C, S, M> {
-        self.map_core(|core| core.dedup(RecordDedup::by_name()))
-    }
-
-    /// Deduplicate adjacent records with identical sequences.
-    #[must_use]
-    pub fn dedup_by_sequence(self) -> Builder<CoreBuilder<SK, L, CS, RecordDedup>, C, S, M> {
-        self.map_core(|core| core.dedup(RecordDedup::by_sequence()))
-    }
-
-    /// Deduplicate adjacent records with identical sequence and quality.
-    #[must_use]
-    pub fn dedup_by_sequence_and_quality(
-        self,
-    ) -> Builder<CoreBuilder<SK, L, CS, RecordDedup>, C, S, M> {
-        self.map_core(|core| core.dedup(RecordDedup::by_sequence_and_quality()))
-    }
-}
-
-// Optional core configuration.
-
-impl<SK, C, L, CS, D, S, M> Builder<CoreBuilder<SK, L, CS, D>, C, S, M> {
-    /// Set a custom chunk sorting strategy. Defaults to
-    /// [`Sequential`].
-    ///
-    /// The selected chunk sorter must be compatible with the selected sort order
-    /// when [`build`](Self::build) is called. Comparator-based sorters such as
-    /// [`Sequential`] are compatible with every built-in order. Specialized
-    /// sorters such as [`RadixThenRefine`] are accepted only for the matching
-    /// accelerated sequence order.
-    #[must_use]
-    pub fn chunk_sort<CS2>(self, chunk_sort: CS2) -> Builder<CoreBuilder<SK, L, CS2, D>, C, S, M> {
-        self.map_core(|core| core.chunk_sort(chunk_sort))
-    }
-
-    /// Override the merge configuration.
-    #[must_use]
-    pub fn merge_config(mut self, config: MergeConfig) -> Self {
-        self.core = self.core.merge_config(config);
-        self
-    }
-
-    /// Use single-threaded comparison sort for in-memory chunks.
-    ///
-    /// This overrides the current chunk sorting strategy. The
-    /// Illumina, paired-end, and long-read convenience methods select
-    /// radix chunk sorting; most other builder paths keep the default
-    /// sequential comparison sorter unless [`Self::chunk_sort`] is
-    /// called explicitly.
-    #[must_use]
-    pub fn sort_with_sequential(self) -> Builder<CoreBuilder<SK, L, Sequential, D>, C, S, M> {
-        self.chunk_sort(Sequential)
-    }
-
-    /// Use rayon parallel sort for in-memory chunks.
-    ///
-    /// This overrides the current chunk sorting strategy. Requires the
-    /// `rayon` feature to be enabled on spillover.
-    #[cfg(feature = "rayon")]
-    #[must_use]
-    pub fn sort_with_parallel(
-        self,
-    ) -> Builder<CoreBuilder<SK, L, spillover::chunk::Parallel, D>, C, S, M> {
-        self.chunk_sort(spillover::chunk::Parallel)
-    }
-}
-
-// build() for keyed sort orders.
-
-type NativeKeyedCodec<O, C> = KeyedDryIceCodec<
-    <O as KeyedOrder>::StoredKey,
-    <C as sealed::ResolveCodec>::S,
-    <C as sealed::ResolveCodec>::Q,
-    <C as sealed::ResolveCodec>::N,
->;
-type OwnedInput<O, C> = <O as CompatibleWith<ResolvedCodec<C>>>::Input;
-type KeyedRunCodec<O, C, D> =
-    <Framing as RunShape<OwnedInput<O, C>, NativeKeyedCodec<O, C>, D>>::Codec;
-type NativeRecord<C> = <<C as KeyedCodec>::KeyedCursor<BufReader<File>> as CodecCursor>::Record;
-type NativeSorter<O, C, CS, L, D> = spillover::sorter::Sorter<
-    OwnedInput<O, C>,
-    O,
-    KeyedRunCodec<O, C, D>,
-    (),
-    D,
-    CS,
-    spillover::sorter::Keyed,
-    L,
->;
-
-macro_rules! owned_keyed_builder {
-    ($limit:ty; $($extra:tt)*) => {
-        impl<O, C, CS, D> Builder<OrderedCore<O, $limit, CS, D>, C, OwnedStorage, CoreKeyed>
-        where
-            O: CompatibleWith<ResolvedCodec<C>> + DeriveKey<OwnedInput<O, C>>
-                + Compare<OwnedInput<O, C>> + Compare<NativeRecord<KeyedRunCodec<O, C, D>>>,
-            O::StoredKey: RecordKey + Clone + 'static,
-            C: sealed::ResolveCodec,
-            Framing: RunShape<OwnedInput<O, C>, NativeKeyedCodec<O, C>, D>,
-            KeyedRunCodec<O, C, D>: KeyedCodec<Key = O::StoredKey>
-                + EncodeKeyedRun<OwnedInput<O, C>>
-                + EncodeKeyedRun<NativeRecord<KeyedRunCodec<O, C, D>>>,
-            for<'a> CS: ChunkSorter<spillover::key::Keyed<usize, O::StoredKey>, spillover::key::KeyedEntryCompare<'a, OwnedInput<O, C>, O>>,
-            $($extra)*
-        {
-            /// Build the configured owned keyed sorter.
-            #[must_use]
-            pub fn build(self) -> NativeSorter<O, C, CS, $limit, D> {
-                let codec = self.codec.resolve();
-                let keyed_codec: NativeKeyedCodec<O, C> = codec.with_record_key();
-                let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(keyed_codec);
-                self.core.keyed_codec(framed).build()
-            }
-        }
-    };
-}
-
-owned_keyed_builder!(ByteLimit;
-    OwnedInput<O, C>: GetSize,
-    O: spillover::key::EstimateKeyMemory<OwnedInput<O, C>>,
-    CS: spillover::chunk::EstimateSortMemory<spillover::key::Keyed<usize, O::StoredKey>>,
-);
-owned_keyed_builder!(ItemLimit;);
-
-// build() for unkeyed sort orders.
-
-type ResolvedCodec<C> = DryIceCodec<
-    <C as sealed::ResolveCodec>::S,
-    <C as sealed::ResolveCodec>::Q,
-    <C as sealed::ResolveCodec>::N,
->;
-type RunCodec<O, C, D> = <Framing as RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>>::Codec;
-type NativeOrdinaryRecord<C> = <<C as Codec>::Cursor<BufReader<File>> as CodecCursor>::Record;
-type NativeUnkeyedSorter<O, C, CS, L, D> = spillover::sorter::Sorter<
-    OwnedInput<O, C>,
-    O,
-    RunCodec<O, C, D>,
-    (),
-    D,
-    CS,
-    spillover::sorter::Unkeyed,
-    L,
->;
-type NativeUnkeyedBuilt<O, C, CS, L, D> = NativeUnkeyedSorter<O, C, CS, L, D>;
-
-impl<O, C, CS, D> Builder<OrderedCore<O, ItemLimit, CS, D>, C, OwnedStorage, CoreUnkeyed>
-where
-    C: sealed::ResolveCodec,
-    O: CompatibleWith<ResolvedCodec<C>>
-        + Compare<OwnedInput<O, C>>
-        + Compare<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    Framing: RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>,
-    RunCodec<O, C, D>:
-        Codec + EncodeRun<OwnedInput<O, C>> + EncodeRun<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    CS: ChunkSorter<OwnedInput<O, C>, O>,
-{
-    /// Build an item-limited sorter using the complete unkeyed order.
-    #[must_use]
-    pub fn build(self) -> NativeUnkeyedBuilt<O, C, CS, spillover::sorter::ItemLimit, D> {
-        let codec = self.codec.resolve();
-        let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(codec);
-        self.core.codec(framed).build()
-    }
-}
-
-impl<O, C, CS, D> Builder<OrderedCore<O, ByteLimit, CS, D>, C, OwnedStorage, CoreUnkeyed>
-where
-    C: sealed::ResolveCodec,
-    O: CompatibleWith<ResolvedCodec<C>>
-        + Compare<OwnedInput<O, C>>
-        + Compare<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    OwnedInput<O, C>: GetSize,
-    Framing: RunShape<OwnedInput<O, C>, ResolvedCodec<C>, D>,
-    RunCodec<O, C, D>:
-        Codec + EncodeRun<OwnedInput<O, C>> + EncodeRun<NativeOrdinaryRecord<RunCodec<O, C, D>>>,
-    CS: ChunkSorter<OwnedInput<O, C>, O> + spillover::chunk::EstimateSortMemory<OwnedInput<O, C>>,
-{
-    /// Build an owned unkeyed sorter under a measured byte budget.
-    #[must_use]
-    pub fn build(self) -> NativeUnkeyedBuilt<O, C, CS, spillover::sorter::ByteLimit, D> {
-        let codec = self.codec.resolve();
-        let framed = <Framing as RunShape<OwnedInput<O, C>, _, D>>::frame(codec);
-        self.core.codec(framed).build()
-    }
-}
-
-type NativeArenaUnkeyed<'a, O, C, CS, D> = spillover::sorter::Sorter<
-    (),
-    O,
-    C,
-    (),
-    D,
-    CS,
-    spillover::sorter::Unkeyed,
-    spillover::sorter::ArenaBuffer<'a, SeqRecordArena>,
->;
-type NativeArenaBuilt<'a, O, C, CS, D> = NativeArenaUnkeyed<'a, O, ResolvedCodec<C>, CS, D>;
-
-impl<'a, O, C, CS, D> Builder<OrderedCore<O, ItemLimit, CS, D>, C, ArenaStorage<'a>, CoreUnkeyed>
-where
-    C: sealed::ResolveCodec,
-    O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>
-        + for<'v> Compare<SeqRecordView<'v>>,
-    for<'v> CS: ChunkSorter<SeqRecordView<'v>, O>,
-{
-    /// Build an item-limited sorter over the selected arena.
-    #[must_use]
-    pub fn build(self) -> NativeArenaBuilt<'a, O, C, CS, D> {
-        let codec = self.codec.resolve();
-        let storage = self.storage.arena;
-        let builder = self.core.codec(codec);
-        let build_in: fn(_, &'a mut SeqRecordArena) -> _ = spillover::sorter::Builder::build_in;
-        build_in(builder, storage)
-    }
-}
-
-type NativeMeasuredArenaUnkeyed<'a, O, C, CS, D> = spillover::sorter::Sorter<
-    (),
-    O,
-    C,
-    (),
-    D,
-    CS,
-    spillover::sorter::Unkeyed,
-    spillover::sorter::MeasuredArena<'a, SeqRecordArena>,
->;
-type NativeMeasuredArenaBuilt<'a, O, C, CS, D> =
-    NativeMeasuredArenaUnkeyed<'a, O, ResolvedCodec<C>, CS, D>;
-
-impl<'a, O, C, CS, D> Builder<OrderedCore<O, ByteLimit, CS, D>, C, ArenaStorage<'a>, CoreUnkeyed>
-where
-    C: sealed::ResolveCodec,
-    O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + Compare<NativeOrdinaryRecord<ResolvedCodec<C>>>
-        + for<'v> Compare<SeqRecordView<'v>>,
-    for<'v> CS:
-        ChunkSorter<SeqRecordView<'v>, O> + spillover::chunk::EstimateSortMemory<SeqRecordView<'v>>,
-{
-    /// Build a measured sorter over the selected arena.
-    #[must_use]
-    pub fn build(self) -> NativeMeasuredArenaBuilt<'a, O, C, CS, D> {
-        let codec = self.codec.resolve();
-        let storage = self.storage.arena;
-        let builder = self.core.codec(codec);
-        let build_measured_in: fn(_, &'a mut SeqRecordArena) -> _ =
-            spillover::sorter::Builder::build_measured_in;
-        build_measured_in(builder, storage)
-    }
-}
-
-type NativeArenaKeyed<'a, O, C, CS, D> = spillover::sorter::Sorter<
-    (),
-    O,
-    C,
-    (),
-    D,
-    CS,
-    spillover::sorter::Keyed,
-    spillover::sorter::ArenaBuffer<'a, SeqRecordArena>,
->;
-
-impl<'a, O, C, CS, D> Builder<OrderedCore<O, ItemLimit, CS, D>, C, ArenaStorage<'a>, CoreKeyed>
-where
-    O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + KeyedOrder
-        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>
-        + for<'v> DeriveKey<SeqRecordView<'v>>
-        + for<'v> Compare<SeqRecordView<'v>>,
-    O::StoredKey: RecordKey + Clone + 'static,
-    C: sealed::ResolveCodec,
-    for<'v, 'order> CS: ChunkSorter<
-            spillover::key::Keyed<usize, O::StoredKey>,
-            spillover::key::KeyedEntryCompare<'order, SeqRecordView<'v>, O>,
-        >,
-{
-    /// Build an item-limited keyed sorter over the selected arena.
-    #[must_use]
-    pub fn build(self) -> NativeArenaKeyed<'a, O, NativeKeyedCodec<O, C>, CS, D> {
-        let codec = self.codec.resolve();
-        let keyed_codec: NativeKeyedCodec<O, C> = codec.with_record_key();
-        let storage = self.storage.arena;
-        let builder = self.core.keyed_codec(keyed_codec);
-        let build_keyed_in: fn(_, &'a mut SeqRecordArena) -> _ =
-            spillover::sorter::Builder::build_keyed_in;
-        build_keyed_in(builder, storage)
-    }
-}
-
-type NativeMeasuredArenaKeyed<'a, O, C, CS, D> = spillover::sorter::Sorter<
-    (),
-    O,
-    C,
-    (),
-    D,
-    CS,
-    spillover::sorter::Keyed,
-    spillover::sorter::MeasuredArena<'a, SeqRecordArena>,
->;
-
-impl<'a, O, C, CS, D> Builder<OrderedCore<O, ByteLimit, CS, D>, C, ArenaStorage<'a>, CoreKeyed>
-where
-    O: CompatibleWith<ResolvedCodec<C>, Input = SeqRecord>
-        + KeyedOrder
-        + Compare<NativeRecord<NativeKeyedCodec<O, C>>>
-        + for<'v> DeriveKey<SeqRecordView<'v>>
-        + for<'v> spillover::key::EstimateKeyMemory<SeqRecordView<'v>>
-        + for<'v> Compare<SeqRecordView<'v>>,
-    O::StoredKey: RecordKey + Clone + 'static,
-    C: sealed::ResolveCodec,
-    CS: spillover::chunk::EstimateSortMemory<spillover::key::Keyed<usize, O::StoredKey>>
-        + for<'v, 'order> ChunkSorter<
-            spillover::key::Keyed<usize, O::StoredKey>,
-            spillover::key::KeyedEntryCompare<'order, SeqRecordView<'v>, O>,
-        >,
-{
-    /// Build a measured keyed sorter using the arena.
-    #[must_use]
-    pub fn build(self) -> NativeMeasuredArenaKeyed<'a, O, NativeKeyedCodec<O, C>, CS, D> {
-        let codec = self.codec.resolve();
-        let keyed_codec: NativeKeyedCodec<O, C> = codec.with_record_key();
-        let storage = self.storage.arena;
-        let builder = self.core.keyed_codec(keyed_codec);
-        let build_keyed_measured_in: fn(_, &'a mut SeqRecordArena) -> _ =
-            spillover::sorter::Builder::build_keyed_measured_in;
-        build_keyed_measured_in(builder, storage)
     }
 }
 
@@ -1523,6 +625,16 @@ mod tests {
     use spillover::key::SortKey;
 
     use super::*;
+    use crate::{DryIceCodec, SeqRecord, SeqRecordArena};
+    use spillover::{
+        chunk::Sequential,
+        dedup::NoDedup,
+        key::{DeriveKey, KeyedOrder},
+        sorter::{
+            Builder as CoreBuilder, ByteLimit, HasCodec, HasOrder, Keyed as CoreKeyed,
+            Unkeyed as CoreUnkeyed,
+        },
+    };
 
     fn make_record(name: &[u8], seq: &[u8], qual: &[u8]) -> SeqRecord {
         SeqRecord::new(name, seq, qual)
@@ -1546,7 +658,8 @@ mod tests {
                 self.sequence.set(self.sequence.get() + 1);
                 b"AC"
             }
-
+        }
+        impl QualityPart for Counted {
             fn quality(&self) -> &[u8] {
                 self.quality.set(self.quality.get() + 1);
                 b"!#"
@@ -1558,6 +671,17 @@ mod tests {
             sequence: std::cell::Cell::new(0),
             quality: std::cell::Cell::new(0),
         };
+        let name = FieldDedup::by_name().capture(&record);
+        assert_eq!(name, b"name");
+        assert_eq!(record.name.replace(0), 1);
+        assert_eq!(record.sequence.get(), 0);
+        assert_eq!(record.quality.get(), 0);
+        let sequence = FieldDedup::by_sequence().capture(&record);
+        assert_eq!(sequence, b"AC");
+        assert_eq!(record.name.get(), 0);
+        assert_eq!(record.sequence.replace(0), 1);
+        assert_eq!(record.quality.get(), 0);
+
         let representative = RecordDedup::by_name().capture(&record);
         assert_eq!(record.name.get(), 1);
         assert_eq!(record.sequence.get(), 1);
@@ -1565,6 +689,25 @@ mod tests {
         assert_eq!(representative.name(), b"name");
         assert_eq!(representative.sequence(), b"AC");
         assert_eq!(representative.quality(), b"!#");
+    }
+
+    #[test]
+    fn field_dedup_reuses_capacity_and_distinguishes_empty_from_absent() {
+        let empty = make_record(b"", b"", b"");
+        let long = make_record(b"long-name", b"ACGTACGT", b"!!!!!!!!");
+        for mut algorithm in [FieldDedup::by_name(), FieldDedup::by_sequence()] {
+            assert!(!algorithm.matches(&empty));
+            algorithm.update(&long);
+            let original = algorithm.previous.as_ref().expect("representative");
+            let capacity = original.capacity();
+            let pointer = original.as_ptr();
+            algorithm.update(&empty);
+            assert!(algorithm.matches(&empty));
+            assert!(!algorithm.matches(&long));
+            let updated = algorithm.previous.as_ref().expect("representative");
+            assert_eq!(updated.as_ptr(), pointer);
+            assert_eq!(updated.capacity(), capacity);
+        }
     }
 
     #[test]
@@ -1758,7 +901,7 @@ mod tests {
 
     #[test]
     fn builder_accepts_arena_storage_mode() {
-        let mut arena = SeqRecordArena::new();
+        let mut arena: SeqRecordArena = SeqRecordArena::new();
 
         let _builder = Builder::new().sort_by_illumina().arena(&mut arena);
     }
@@ -1774,34 +917,46 @@ mod tests {
     }
 
     #[test]
-    fn sort_by_sequence_exact_selects_unkeyed_sequence_order() {
+    fn sort_by_exact_sequence_selects_unkeyed_sequence_order() {
         fn assert_builder_type<T>(_: &T) {}
 
-        let builder = Builder::new().sort_by_sequence_exact();
+        let builder = Builder::new().sort_by_exact_sequence();
 
         assert_builder_type::<
             Builder<
-                OrderedCore<UnkeyedSequenceOrder, ByteLimit, Sequential, NoDedup>,
-                NeedsCodec,
-                OwnedStorage,
+                CoreBuilder<
+                    HasOrder<UnkeyedSequenceOrder>,
+                    HasCodec<DryIceCodec>,
+                    ByteLimit,
+                    (),
+                    NoDedup,
+                    Sequential,
+                >,
+                builder::OwnedStorage,
                 CoreUnkeyed,
             >,
         >(&builder);
     }
 
     #[test]
-    fn sort_by_sequence_exact_overrides_chunk_sorter_to_sequential() {
+    fn sort_by_exact_sequence_overrides_chunk_sorter_to_sequential() {
         fn assert_builder_type<T>(_: &T) {}
 
         let builder = Builder::new()
             .chunk_sort(RadixThenRefine::<38>)
-            .sort_by_sequence_exact();
+            .sort_by_exact_sequence();
 
         assert_builder_type::<
             Builder<
-                OrderedCore<UnkeyedSequenceOrder, ByteLimit, Sequential, NoDedup>,
-                NeedsCodec,
-                OwnedStorage,
+                CoreBuilder<
+                    HasOrder<UnkeyedSequenceOrder>,
+                    HasCodec<DryIceCodec>,
+                    ByteLimit,
+                    (),
+                    NoDedup,
+                    Sequential,
+                >,
+                builder::OwnedStorage,
                 CoreUnkeyed,
             >,
         >(&builder);
@@ -1815,9 +970,15 @@ mod tests {
 
         assert_builder_type::<
             Builder<
-                OrderedCore<Reverse<SequenceOrder<38>>, ByteLimit, Sequential, NoDedup>,
-                NeedsCodec,
-                OwnedStorage,
+                CoreBuilder<
+                    HasOrder<Reverse<SequenceOrder<38>>>,
+                    HasCodec<DryIceCodec>,
+                    ByteLimit,
+                    (),
+                    NoDedup,
+                    Sequential,
+                >,
+                builder::OwnedStorage,
                 CoreKeyed,
             >,
         >(&builder);
@@ -1832,7 +993,7 @@ mod tests {
             .build();
 
         let _exact = Builder::new()
-            .sort_by_sequence_exact()
+            .sort_by_exact_sequence()
             .codec(DryIceCodec::new())
             .max_buffer_items(1)
             .build();
@@ -1890,8 +1051,10 @@ mod tests {
         let kb = order.derive_key(&b);
 
         assert_eq!(order.compare_keys(&ka, &kb), Ordering::Equal);
+        assert_eq!(order.compare(&a, &b), Ordering::Equal);
+        let refined = order.then_by_quality();
         assert_eq!(
-            order.compare(&a, &b),
+            refined.compare(&a, &b),
             Ordering::Greater,
             "same sequence, IIII > !!!! under the complete order"
         );

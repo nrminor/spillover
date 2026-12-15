@@ -1,25 +1,19 @@
 //! Orders for whole read pairs.
 
+use super::ThenQuality;
 use std::cmp::Ordering;
-
-use super::{
-    CompatibleWith,
-    sealed::{Framing, RunShape},
-};
 
 use spillover::{
     compare::Compare,
-    dedup::NoDedup,
     key::{DeriveKey, EstimateKeyMemory, KeyMemory, KeyedOrder},
 };
 
 use crate::{
-    codec::{DryIceCodec, KeyedDryIceCodec, OrphanPairCodec},
     key::PackedSequenceKey,
-    record::{ReadPair, SeqRecord, SeqRecordParts},
+    record::{QualityPart, ReadPair, SeqRecordParts},
 };
 
-/// Compare both sequences, both qualities, then both full names.
+/// Compare complete first and second sequences.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PairSequenceExactOrder;
 
@@ -42,7 +36,7 @@ pub struct PairQualityOrder;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PairLengthsOrder;
 
-/// Compare both sequences, both qualities, then both names, allowing a missing mate.
+/// Compare both sequences, allowing a missing mate.
 ///
 /// Missing second-read fields compare before present fields within the existing
 /// field-major order. Complete pairs stay intact; a lone R2 is normalized by
@@ -92,60 +86,35 @@ pub const PAIR_QUALITY_ORDER: PairQualityOrder = PairQualityOrder;
 /// Pair length order.
 pub const PAIR_LENGTHS_ORDER: PairLengthsOrder = PairLengthsOrder;
 
-macro_rules! raw_orphan_orders {
-    ($($order:ty),+ $(,)?) => {$(
-        impl CompatibleWith<DryIceCodec> for $order {
-            type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-        }
-    )+};
-}
-
-raw_orphan_orders!(
-    OrphanPairSequenceExactOrder,
-    OrphanPairNameOrder,
-    OrphanPairQualityOrder,
-    OrphanPairLengthsOrder
-);
-
-impl<const N: usize> CompatibleWith<DryIceCodec> for OrphanPairSequenceOrder<N> {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-}
-
-impl RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, DryIceCodec, NoDedup> for Framing {
-    type Codec = OrphanPairCodec<DryIceCodec>;
-
-    fn frame(codec: DryIceCodec) -> Self::Codec {
-        OrphanPairCodec::new(codec)
-    }
-}
-
-impl<K> RunShape<ReadPair<SeqRecord, Option<SeqRecord>>, KeyedDryIceCodec<K>, NoDedup> for Framing {
-    type Codec = OrphanPairCodec<KeyedDryIceCodec<K>>;
-
-    fn frame(codec: KeyedDryIceCodec<K>) -> Self::Codec {
-        OrphanPairCodec::new(codec)
-    }
-}
-
 impl<R: SeqRecordParts> Compare<ReadPair<R>> for PairSequenceExactOrder {
     fn compare(&self, left: &ReadPair<R>, right: &ReadPair<R>) -> Ordering {
-        let left_fields = (
-            left.r1().sequence(),
-            left.r2().sequence(),
-            left.r1().quality(),
-            left.r2().quality(),
-            left.r1().name(),
-            left.r2().name(),
-        );
-        let right_fields = (
-            right.r1().sequence(),
-            right.r2().sequence(),
-            right.r1().quality(),
-            right.r2().quality(),
-            right.r1().name(),
-            right.r2().name(),
-        );
+        let left_fields = (left.r1().sequence(), left.r2().sequence());
+        let right_fields = (right.r1().sequence(), right.r2().sequence());
         left_fields.cmp(&right_fields)
+    }
+}
+
+impl<O: Compare<ReadPair<R>>, R: QualityPart> Compare<ReadPair<R>> for ThenQuality<O> {
+    fn compare(&self, left: &ReadPair<R>, right: &ReadPair<R>) -> Ordering {
+        self.0
+            .compare(left, right)
+            .then_with(|| PAIR_QUALITY_ORDER.compare(left, right))
+    }
+}
+
+impl PairSequenceExactOrder {
+    /// Compare both qualities after both sequences tie.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
+    }
+}
+
+impl<const N: usize> PairSequenceOrder<N> {
+    /// Compare both qualities after both sequences tie.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
     }
 }
 
@@ -157,7 +126,7 @@ impl<R: SeqRecordParts> Compare<ReadPair<R>> for PairNameOrder {
     }
 }
 
-impl<R: SeqRecordParts> Compare<ReadPair<R>> for PairQualityOrder {
+impl<R: QualityPart> Compare<ReadPair<R>> for PairQualityOrder {
     fn compare(&self, left: &ReadPair<R>, right: &ReadPair<R>) -> Ordering {
         let left_qualities = (left.r1().quality(), left.r2().quality());
         let right_qualities = (right.r1().quality(), right.r2().quality());
@@ -206,41 +175,43 @@ impl<const N: usize, R: SeqRecordParts> EstimateKeyMemory<ReadPair<R>> for PairS
     }
 }
 
-type ExactFields<'a> = (
-    &'a [u8],
-    Option<&'a [u8]>,
-    &'a [u8],
-    Option<&'a [u8]>,
-    &'a [u8],
-    Option<&'a [u8]>,
-);
-
-impl OrphanPairSequenceExactOrder {
-    fn fields<R: SeqRecordParts>(unit: &ReadPair<R, Option<R>>) -> ExactFields<'_> {
-        let first = unit.r1();
-        let second = unit.r2().as_ref();
-        let first_sequence = first.sequence();
-        let second_sequence = second.map(SeqRecordParts::sequence);
-        let first_quality = first.quality();
-        let second_quality = second.map(SeqRecordParts::quality);
-        let first_name = first.name();
-        let second_name = second.map(SeqRecordParts::name);
-        (
-            first_sequence,
-            second_sequence,
-            first_quality,
-            second_quality,
-            first_name,
-            second_name,
-        )
+impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanPairSequenceExactOrder {
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        let left_fields = (
+            left.r1().sequence(),
+            left.r2().as_ref().map(SeqRecordParts::sequence),
+        );
+        let right_fields = (
+            right.r1().sequence(),
+            right.r2().as_ref().map(SeqRecordParts::sequence),
+        );
+        left_fields.cmp(&right_fields)
     }
 }
 
-impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanPairSequenceExactOrder {
+impl<O: Compare<ReadPair<R, Option<R>>>, R: QualityPart> Compare<ReadPair<R, Option<R>>>
+    for ThenQuality<O>
+{
     fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
-        let left_fields = Self::fields(left);
-        let right_fields = Self::fields(right);
-        left_fields.cmp(&right_fields)
+        self.0
+            .compare(left, right)
+            .then_with(|| ORPHAN_PAIR_QUALITY_ORDER.compare(left, right))
+    }
+}
+
+impl OrphanPairSequenceExactOrder {
+    /// Compare both qualities after both sequences tie.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
+    }
+}
+
+impl<const N: usize> OrphanPairSequenceOrder<N> {
+    /// Compare both qualities after both sequences tie.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
     }
 }
 
@@ -258,15 +229,15 @@ impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanPairNameOrder 
     }
 }
 
-impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for OrphanPairQualityOrder {
+impl<R: QualityPart> Compare<ReadPair<R, Option<R>>> for OrphanPairQualityOrder {
     fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
         let left_fields = (
             left.r1().quality(),
-            left.r2().as_ref().map(SeqRecordParts::quality),
+            left.r2().as_ref().map(QualityPart::quality),
         );
         let right_fields = (
             right.r1().quality(),
-            right.r2().as_ref().map(SeqRecordParts::quality),
+            right.r2().as_ref().map(QualityPart::quality),
         );
         left_fields.cmp(&right_fields)
     }

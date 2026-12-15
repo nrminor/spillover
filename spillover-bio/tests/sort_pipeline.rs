@@ -27,12 +27,13 @@ use spillover::{
     sorter::{ByteLimit, VisitSortedItems},
 };
 use spillover_bio::{
+    Builder, QualityPart,
     codec::{DryIceCodec, PairCodec},
     key::PackedSequenceKey,
     radix::RadixThenRefine,
     record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{
-        Builder, CompatibleWith, ILLUMINA_ORDER, LENGTH_ORDER, NAME_ORDER, RecordDedup, Reverse,
+        CompatibleWith, ILLUMINA_ORDER, LENGTH_ORDER, NAME_ORDER, RecordDedup, Reverse,
         SeqRecordSink, SequenceOrder,
     },
 };
@@ -69,7 +70,7 @@ struct VecSink {
 impl SeqRecordSink for VecSink {
     type Error = std::convert::Infallible;
 
-    fn write_record<R: SeqRecordParts + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error> {
+    fn write_record<R: QualityPart + ?Sized>(&mut self, record: &R) -> Result<(), Self::Error> {
         self.records.push(SeqRecord::from_slices(
             record.name(),
             record.sequence(),
@@ -87,7 +88,7 @@ struct FailingSink;
 impl SeqRecordSink for FailingSink {
     type Error = std::io::Error;
 
-    fn write_record<R: SeqRecordParts + ?Sized>(&mut self, _record: &R) -> Result<(), Self::Error> {
+    fn write_record<R: QualityPart + ?Sized>(&mut self, _record: &R) -> Result<(), Self::Error> {
         Err(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "destination closed",

@@ -209,12 +209,12 @@ fn bio_builder_each_dedup_mode_across_spills() {
             .sort_by_name()
             .codec(DryIceCodec::new())
             .max_buffer_items(1);
-        let builder = match mode {
-            0 => builder.dedup_by_name(),
-            1 => builder.dedup_by_sequence(),
-            _ => builder.dedup_by_sequence_and_quality(),
+        let algorithm = match mode {
+            0 => RecordDedup::by_name(),
+            1 => RecordDedup::by_sequence(),
+            _ => RecordDedup::by_sequence_and_quality(),
         };
-        let mut sorter = builder.build();
+        let mut sorter = builder.dedup(algorithm).build();
         for record in &records {
             sorter.push(record.clone()).expect("push");
         }
@@ -282,7 +282,7 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
     let sorter = Builder::new()
         .codec(codec)
         .dedup_by_sequence_and_quality()
-        .sort_by_sequence_exact()
+        .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .max_buffer_items(1)
         .build();
     check_bio_dedup_output!(sorter, record => record.clone());
@@ -290,7 +290,7 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
     let sorter = Builder::new()
         .codec(codec)
         .dedup_by_sequence_and_quality()
-        .sort_by_sequence_exact()
+        .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .measured_budget(1)
         .build();
     check_bio_dedup_output!(sorter, record => record.clone());
@@ -322,7 +322,7 @@ fn dedup_survives_arena_configuration_in_all_build_modes() {
     let codec = DryIceCodec::new();
     let sorter = Builder::new()
         .dedup_by_sequence_and_quality()
-        .sort_by_sequence_exact()
+        .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .codec(codec)
         .max_buffer_items(1)
         .arena(&mut arena)
@@ -331,7 +331,7 @@ fn dedup_survives_arena_configuration_in_all_build_modes() {
 
     let sorter = Builder::new()
         .codec(codec)
-        .sort_by_sequence_exact()
+        .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .dedup_by_sequence_and_quality()
         .measured_budget(1)
         .arena(&mut arena)

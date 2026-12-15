@@ -1,17 +1,17 @@
 [package]
 name = "spillover-bio"
 description = "Genomics-focused disk-spilling sort pipeline for FASTQ/FASTA sequence records"
-version.workspace = true
+version = "2.0.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
 [features]
-experimental-builder = []
 rayon = ["spillover/rayon"]
 
 [dependencies]
+ref-cast = "1.0.27"
 bitnuc = "0.4.1"
 dryice-bio = { version = "0.5.0", default-features = false }
 get-size2 = { version = "0.7.4", features = ["derive"] }
@@ -24,7 +24,3 @@ workspace = true
 [dev-dependencies]
 proptest = { workspace = true }
 thiserror = { workspace = true }
-
-[[test]]
-name = "explicit_codecs"
-required-features = ["experimental-builder"]

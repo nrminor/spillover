@@ -2,13 +2,13 @@
 //!
 //! Run with `cargo run -p spillover-bio --example 08_sort_read_pairs`.
 
-use spillover_bio::sort::ILLUMINA_ORPHAN_PAIR_ORDER;
 use std::{cmp::Ordering, error::Error};
 
 use spillover::compare::Compare;
 use spillover_bio::{
     Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordParts,
-    sort::{CompatibleWith, in_memory::InMemory},
+    codec::OrphanPairCodec,
+    sort::{CompatibleWith, ILLUMINA_ORPHAN_PAIR_ORDER},
 };
 
 struct LeadingName;
@@ -21,13 +21,7 @@ impl<R: SeqRecordParts> Compare<ReadPair<R, Option<R>>> for LeadingName {
     }
 }
 
-impl CompatibleWith<DryIceCodec> for LeadingName {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-}
-
-impl CompatibleWith<InMemory> for LeadingName {
-    type Input = ReadPair<SeqRecord, Option<SeqRecord>>;
-}
+impl CompatibleWith<OrphanPairCodec<DryIceCodec>> for LeadingName {}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let inputs = [
@@ -67,14 +61,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     ];
     let order = ILLUMINA_ORPHAN_PAIR_ORDER;
     let mut mixed = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().orphan_pairs())
         .sort_by(order)
         .max_buffer_items(1)
         .build();
     let mut custom = InMemoryBuilder::new().sort_by(LeadingName).build();
     let order = LeadingName;
     let mut custom_disk = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().orphan_pairs())
         .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();

@@ -70,8 +70,8 @@ const fn make_tag(n: usize) -> [u8; 16] {
 /// padding), sequences that differ only by trailing A's versus
 /// truncation will receive identical packed keys. Packed keys alone do not
 /// define exact raw-byte order. [`SequenceOrder`](crate::sort::SequenceOrder)
-/// refines equal keys with full sequence and quality comparisons; use
-/// [`Builder::sort_by_sequence_exact`](crate::sort::Builder::sort_by_sequence_exact)
+/// refines equal keys by full sequence bytes; use
+/// [`Builder::sort_by_exact_sequence`](crate::sort::Builder::sort_by_exact_sequence)
 /// for exact raw-byte ordering.
 ///
 /// Supported widths are 0 through 9999 bytes. Operations and associated

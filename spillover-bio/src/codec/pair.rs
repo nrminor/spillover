@@ -2,15 +2,15 @@
 
 use std::io::{Read, Write};
 
-use dryice::{DryIceError, NameCodec, QualityCodec, RecordKey, SequenceCodec};
+use dryice::{DryIceError, NameCodec, QualityCodec, RecordKey, SequenceCodec, WithQuality};
 use spillover::codec::{
     Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodec, KeyedCodecCursor,
     KeyedCodecWriter, TakeOwned,
 };
 use spillover::key::Keyed;
 
-use super::{DryIceCodec, KeyedDryIceCodec, RunCompatibleWith, WriterAdapter};
-use crate::record::{ReadPair, SeqRecord, SeqRecordParts};
+use super::{DryIceCodec, KeyedDryIceCodec, WriterAdapter};
+use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames consecutive dryice records as pairs. Block sizes count physical reads.
 ///
@@ -215,9 +215,8 @@ where
     }
 }
 
-impl<S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec for PairCodec<DryIceCodec<S, Q, N>>
-where
-    Q::Retention: super::QualityBytes,
+impl<S: SequenceCodec, Q: QualityCodec<Retention = WithQuality>, N: NameCodec> Codec
+    for PairCodec<DryIceCodec<S, Q, N>>
 {
     type Error = PairCodecError;
     type Cursor<R: Read> = PairCursor<<DryIceCodec<S, Q, N> as Codec>::Cursor<R>>;
@@ -232,10 +231,12 @@ where
     }
 }
 
-impl<K: RecordKey + Clone + PartialEq, S: SequenceCodec, Q: QualityCodec, N: NameCodec> Codec
-    for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
-where
-    Q::Retention: super::QualityBytes,
+impl<
+    K: RecordKey + Clone + PartialEq,
+    S: SequenceCodec,
+    Q: QualityCodec<Retention = WithQuality>,
+    N: NameCodec,
+> Codec for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
 {
     type Error = PairCodecError;
     type Cursor<R: Read> = KeyedPairCursor<<KeyedDryIceCodec<K, S, Q, N> as Codec>::Cursor<R>, K>;
@@ -251,10 +252,12 @@ where
     }
 }
 
-impl<K: RecordKey + Clone + PartialEq, S: SequenceCodec, Q: QualityCodec, N: NameCodec> KeyedCodec
-    for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
-where
-    Q::Retention: super::QualityBytes,
+impl<
+    K: RecordKey + Clone + PartialEq,
+    S: SequenceCodec,
+    Q: QualityCodec<Retention = WithQuality>,
+    N: NameCodec,
+> KeyedCodec for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
 {
     type Key = K;
     type KeyedCursor<R: Read> = <Self as Codec>::Cursor<R>;
@@ -286,10 +289,8 @@ where
     }
 }
 
-impl<R: SeqRecordParts, S: RunCompatibleWith<Q, N>, Q: QualityCodec, N: NameCodec>
+impl<R: QualityPart, S: SequenceCodec, Q: QualityCodec<Retention = WithQuality>, N: NameCodec>
     EncodeRun<ReadPair<R>> for PairCodec<DryIceCodec<S, Q, N>>
-where
-    Q::Retention: super::QualityBytes,
 {
     type Writer<W: Write> = PairWriter<<DryIceCodec<S, Q, N> as EncodeRun<R>>::Writer<W>>;
 
@@ -301,12 +302,22 @@ where
 
 /// Writer for pair runs with the same supplied key on each physical record.
 #[doc(hidden)]
-pub struct KeyedPairWriter<W, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>(
-    WriterAdapter<W, S, Q, N, K>,
-);
+pub struct KeyedPairWriter<
+    W,
+    S: SequenceCodec,
+    Q: QualityCodec<Retention = WithQuality>,
+    N: NameCodec,
+    K,
+>(WriterAdapter<W, S, Q, N, K>);
 
-impl<W: Write, R: SeqRecordParts, K: RecordKey, S: SequenceCodec, Q: QualityCodec, N: NameCodec>
-    KeyedCodecWriter<ReadPair<R>, K> for KeyedPairWriter<W, S, Q, N, K>
+impl<
+    W: Write,
+    R: QualityPart,
+    K: RecordKey,
+    S: SequenceCodec,
+    Q: QualityCodec<Retention = WithQuality>,
+    N: NameCodec,
+> KeyedCodecWriter<ReadPair<R>, K> for KeyedPairWriter<W, S, Q, N, K>
 {
     type Error = PairCodecError;
 
@@ -325,14 +336,12 @@ impl<W: Write, R: SeqRecordParts, K: RecordKey, S: SequenceCodec, Q: QualityCode
 }
 
 impl<
-    R: SeqRecordParts,
+    R: QualityPart,
     K: RecordKey + Clone + PartialEq,
-    S: RunCompatibleWith<Q, N>,
-    Q: QualityCodec,
+    S: SequenceCodec,
+    Q: QualityCodec<Retention = WithQuality>,
     N: NameCodec,
 > EncodeKeyedRun<ReadPair<R>> for PairCodec<KeyedDryIceCodec<K, S, Q, N>>
-where
-    Q::Retention: super::QualityBytes,
 {
     type KeyedWriter<W: Write> = KeyedPairWriter<W, S, Q, N, K>;
 
@@ -344,7 +353,6 @@ where
 }
 
 impl<S, Q, N> PairCodec<super::DryIceCodec<S, Q, N>> {
-    #[cfg(feature = "experimental-builder")]
     pub(crate) fn with_record_key<K: dryice::RecordKey>(
         self,
     ) -> PairCodec<KeyedDryIceCodec<K, S, Q, N>> {
@@ -359,8 +367,7 @@ impl<S, Q, N> PairCodec<super::DryIceCodec<S, Q, N>> {
         O: spillover::key::KeyedOrder,
         O::StoredKey: dryice::RecordKey,
     {
-        let keyed_codec = self.0.with_record_key();
-        PairCodec::new(keyed_codec)
+        self.with_record_key()
     }
 }
 

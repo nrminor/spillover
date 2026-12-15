@@ -15,9 +15,7 @@ impl<R: SeqRecordParts> Compare<R> for DownstreamNameOrder {
     }
 }
 
-impl CompatibleWith<DryIceCodec> for DownstreamNameOrder {
-    type Input = SeqRecord;
-}
+impl CompatibleWith<DryIceCodec> for DownstreamNameOrder {}
 
 #[test]
 fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage() {
@@ -77,7 +75,7 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
 #[test]
 fn downstream_chunk_sorter_obeys_keyed_full_record_tiebreaks_across_spills() {
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
         .codec(DryIceCodec::new())
         .chunk_sort(ComparisonSort)
         .measured_budget(1)
@@ -389,7 +387,8 @@ fn owned_keyed_default_radix_spills_follow_complete_sequence_order_below_fallbac
 #[test]
 fn quality_tiebreaker_orders_identical_sequences() {
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(100)
         .build();
@@ -423,7 +422,8 @@ fn keyed_merge_preserves_quality_tiebreak_across_run_boundaries() {
     // All sequences are identical; merge must use full-record fallback
     // when packed keys tie to preserve quality ordering.
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();
@@ -640,7 +640,8 @@ fn large_dataset_matches_reference_sort() {
         .collect();
 
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(50)
         .build();
@@ -655,7 +656,7 @@ fn large_dataset_matches_reference_sort() {
         .map(|r| r.expect("decode"))
         .collect();
 
-    input.sort_by(|a, b| ILLUMINA_ORDER.compare(a, b));
+    input.sort_by(|a, b| ILLUMINA_ORDER.then_by_quality().compare(a, b));
 
     assert_eq!(results.len(), input.len());
     for (i, (got, expected)) in results.iter().zip(input.iter()).enumerate() {
@@ -774,7 +775,8 @@ fn realistic_150bp_reads_sort_correctly() {
         .collect();
 
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(20)
         .build();
@@ -999,7 +1001,7 @@ fn unkeyed_sort_preserves_exact_sequence_and_quality_ordering() {
     // The unkeyed path uses full (sequence, quality) comparison
     // during merge, so sequence+quality ordering is exact across
     // run boundaries.
-    let order = ILLUMINA_ORDER.unkeyed();
+    let order = ILLUMINA_ORDER.then_by_quality().unkeyed();
     let mut sorter = Builder::new()
         .codec(DryIceCodec::new())
         .sort_by_unkeyed(order)
@@ -1043,7 +1045,7 @@ fn unkeyed_sort_preserves_exact_sequence_and_quality_ordering() {
 #[test]
 fn exact_sequence_sort_uses_raw_sequence_order() {
     let mut sorter = Builder::new()
-        .sort_by_sequence_exact()
+        .sort_by_exact_sequence()
         .codec(DryIceCodec::new())
         .max_buffer_items(100)
         .build();
@@ -1073,7 +1075,7 @@ fn exact_sequence_sort_matches_reference_across_runs() {
     ];
 
     let mut sorter = Builder::new()
-        .sort_by_sequence_exact()
+        .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();

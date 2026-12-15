@@ -8,18 +8,67 @@ use spillover::{
     merge::{MergeConfig, MergeError},
 };
 use spillover_bio::{
-    codec::DryIceCodec,
+    Builder, QualityPart,
+    codec::{DryIceCodec, PairCodec},
     record::{ReadPair, SeqRecord, SeqRecordParts},
     sort::{
-        Builder, CompatibleWith, ILLUMINA_250_PAIR_ORDER, ILLUMINA_PAIR_ORDER, PAIR_LENGTHS_ORDER,
-        PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER, Reverse,
+        CompatibleWith, ILLUMINA_250_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ILLUMINA_PAIR_ORDER,
+        PAIR_LENGTHS_ORDER, PAIR_NAME_ORDER, PAIR_QUALITY_ORDER, PAIR_SEQUENCE_EXACT_ORDER,
+        Reverse,
     },
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn second_mate_quality_breaks_ties_across_intermediate_runs() -> TestResult {
+    let mut config = MergeConfig::default();
+    config.max_fan_in = FanIn::new(2).ok_or("invalid fan-in")?;
+    let codec = DryIceCodec::new();
+    let strict_order = ILLUMINA_PAIR_ORDER.then_by_quality();
+    let optional_order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality();
+
+    let mut strict = Builder::new()
+        .codec(codec.pairs())
+        .sort_by(strict_order)
+        .merge_config(config.clone())
+        .max_buffer_items(1)
+        .build();
+    let mut optional = Builder::new()
+        .codec(codec.orphan_pairs())
+        .sort_by(optional_order)
+        .merge_config(config)
+        .max_buffer_items(1)
+        .build();
+
+    for score in [b"I", b"!", b"#", b"I", b"!"] {
+        let first = SeqRecord::new("r1", "C", "!");
+        let second = SeqRecord::new("r2", "A", score);
+        let pair = ReadPair::from_mates(first.clone(), second.clone());
+        strict.push(pair)?;
+        let unit = ReadPair::from_optional_mates(Some(first), Some(second)).ok_or("pair")?;
+        optional.push(unit)?;
+    }
+
+    let mut strict_scores = Vec::new();
+    for pair in strict.finish()? {
+        strict_scores.extend_from_slice(pair?.r2().quality());
+    }
+    let mut optional_scores = Vec::new();
+    for unit in optional.finish()? {
+        let unit = unit?;
+        let mate = unit.r2().as_ref().ok_or("lost mate")?;
+        optional_scores.extend_from_slice(mate.quality());
+    }
+    if strict_scores != b"!!#II" || optional_scores != b"!!#II" {
+        return Err(format!("unexpected R2 scores: {strict_scores:?}, {optional_scores:?}").into());
+    }
+    Ok(())
+}
+
 type Fields = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 
-fn fields<R: SeqRecordParts>(pair: &ReadPair<R>) -> Fields {
+fn fields<R: QualityPart>(pair: &ReadPair<R>) -> Fields {
     (
         pair.r1().name().to_vec(),
         pair.r1().sequence().to_vec(),
@@ -37,6 +86,8 @@ fn input_pairs() -> Vec<ReadPair<SeqRecord>> {
     let long_quality = "!".repeat(153);
     let inputs = [
         ("z/1", "AC", "zz", "z/2", "TT", "!!"),
+        ("y/1", "AC", "AA", "y/2", "TT", "!!"),
+        ("x/1", "AC", "AA", "x/2", "TT", "!!"),
         ("a/1", "AC", "!!", "a/2", "AA", "zz"),
         ("b/1", "AC", "!!", "b/2", "AC", "!!"),
         ("c/1", "ac", "!!", "c/2", "AA", "!!"),
@@ -107,9 +158,7 @@ impl<R: SeqRecordParts> Compare<ReadPair<R>> for PairTotalLength {
     }
 }
 
-impl CompatibleWith<DryIceCodec> for PairTotalLength {
-    type Input = ReadPair<SeqRecord>;
-}
+impl CompatibleWith<PairCodec<DryIceCodec>> for PairTotalLength {}
 
 #[test]
 fn built_in_orders_survive_multi_pass_merge() -> TestResult {
@@ -117,7 +166,7 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
     let mut merge_config = MergeConfig::default();
     merge_config.max_fan_in = FanIn::new(2).expect("fan-in must be at least two");
 
-    let codec = DryIceCodec::new();
+    let codec = DryIceCodec::new().pairs();
 
     macro_rules! check_order {
         ($builder:expr, $order:expr) => {{
@@ -161,6 +210,10 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
         Builder::new().codec(codec).sort_by_unkeyed(PairTotalLength),
         PairTotalLength
     );
+    let quality = ILLUMINA_PAIR_ORDER.then_by_quality();
+    check_order!(Builder::new().codec(codec).sort_by(quality), quality);
+    let exact = PAIR_SEQUENCE_EXACT_ORDER.then_by_quality();
+    check_order!(Builder::new().codec(codec).sort_by_unkeyed(exact), exact);
     let reversed = Reverse(ILLUMINA_PAIR_ORDER);
     check_order!(Builder::new().codec(codec).sort_by(reversed), reversed);
     let reversed_twice = Reverse(Reverse(ILLUMINA_PAIR_ORDER));
@@ -174,7 +227,7 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
 #[test]
 fn odd_physical_blocks_and_mixed_output_keep_whole_pairs() -> TestResult {
     let input = input_pairs();
-    let codec = DryIceCodec::new().with_block_records(3);
+    let codec = DryIceCodec::new().with_block_records(3).pairs();
     let mut sorter = Builder::new()
         .codec(codec)
         .sort_by_illumina_pairs()
@@ -326,16 +379,14 @@ impl<R: SeqRecordParts + ?Sized> Compare<R> for ExactEncodedLength {
 }
 
 // Deliberately no raw-codec grant: explicit configuration must stand alone.
-impl CompatibleWith<DryIceCodec<dryice::TwoBitExactCodec>> for ExactEncodedLength {
-    type Input = SeqRecord;
-}
+impl CompatibleWith<DryIceCodec<dryice::TwoBitExactCodec>> for ExactEncodedLength {}
 
 fn build_generic_pair_order<O>(order: O)
 where
-    O: CompatibleWith<DryIceCodec, Input = ReadPair<SeqRecord>> + Compare<ReadPair<SeqRecord>>,
+    O: CompatibleWith<PairCodec<DryIceCodec>> + Compare<ReadPair<SeqRecord>>,
 {
     let _sorter = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().pairs())
         .sort_by_unkeyed(order)
         .max_buffer_items(2)
         .build();
@@ -344,27 +395,27 @@ where
 #[test]
 fn standalone_build_infers_input_without_push_or_output_annotations() {
     let _single_keyed = Builder::new().sort_by_illumina().build();
-    let _single_unkeyed = Builder::new().sort_by_sequence_exact().build();
+    let _single_unkeyed = Builder::new().sort_by_exact_sequence().build();
     let _pair_keyed = Builder::new().sort_by_illumina_pairs().build();
     let _pair_unkeyed = Builder::new().sort_by_pair_sequence_exact().build();
     let order = PairTotalLength;
     let _custom_pair = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().pairs())
         .sort_by_unkeyed(order)
         .build();
     let order = Reverse(ILLUMINA_PAIR_ORDER);
     let _reverse_pair = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().pairs())
         .sort_by(order)
         .build();
     let order = Reverse(PairTotalLength);
     let _reverse_custom = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().pairs())
         .sort_by_unkeyed(order)
         .build();
     let order = Reverse(Reverse(PairTotalLength));
     let _nested_reverse = Builder::new()
-        .codec(DryIceCodec::new())
+        .codec(DryIceCodec::new().pairs())
         .sort_by_unkeyed(order)
         .build();
     let order = ExactEncodedLength;

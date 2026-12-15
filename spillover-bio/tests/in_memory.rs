@@ -9,12 +9,13 @@ use std::{cmp::Ordering, convert::Infallible, io::Read};
 use dryice::{NameCodec, QualityCodec, SequenceCodec};
 use spillover::{SortedItemsError, compare::Compare};
 use spillover_bio::{
+    Builder as ExternalBuilder,
     codec::{DecodedRecord, DryIceCodec},
     record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
     sort::{
-        Builder as ExternalBuilder, CompatibleWith, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER,
-        LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER,
-        PAIRED_END_ORDER, Reverse, UnkeyedSequenceOrder, in_memory::Builder,
+        CompatibleWith, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, LONG_READ_ORDER,
+        NAME_ORDER, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER, Reverse,
+        UnkeyedSequenceOrder, in_memory::Builder,
     },
 };
 
@@ -239,9 +240,6 @@ fn explicit_arena_materialization_copies_only_accepted_records() {
 }
 
 struct ByLength;
-impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for ByLength {
-    type Input = SeqRecord;
-}
 impl<R: SeqRecordParts> Compare<R> for ByLength {
     fn compare(&self, a: &R, b: &R) -> Ordering {
         a.sequence().len().cmp(&b.sequence().len())
@@ -258,8 +256,6 @@ impl Compare<SeqRecord> for ConfigurationNameOrder {
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
     Compare<DecodedRecord<R, S, Q, N, K>> for ConfigurationNameOrder
-where
-    DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
 {
     fn compare(
         &self,
@@ -276,12 +272,7 @@ impl Compare<ReadPair<SeqRecord>> for ConfigurationNameOrder {
     }
 }
 
-impl CompatibleWith<DryIceCodec> for ConfigurationNameOrder {
-    type Input = SeqRecord;
-}
-impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for ConfigurationNameOrder {
-    type Input = ReadPair<SeqRecord>;
-}
+impl CompatibleWith<DryIceCodec> for ConfigurationNameOrder {}
 
 #[test]
 fn same_order_infers_single_external_reads_and_intact_memory_pairs() {
@@ -438,7 +429,7 @@ fn all_single_presets_and_radix_sort_larger_inputs() {
     check!(Builder::new().sort_by_paired_end(), PAIRED_END_ORDER);
     check!(Builder::new().sort_by_long_read(), LONG_READ_ORDER);
     check!(
-        Builder::new().sort_by_sequence_exact(),
+        Builder::new().sort_by_exact_sequence(),
         UnkeyedSequenceOrder
     );
     check!(Builder::new().sort_by_name(), NAME_ORDER);
@@ -484,10 +475,6 @@ fn pair_presets_preserve_whole_pairs() {
 }
 
 struct BorrowedOnlyName;
-
-impl CompatibleWith<spillover_bio::sort::in_memory::InMemory> for BorrowedOnlyName {
-    type Input = SeqRecord;
-}
 
 impl Compare<SeqRecordView<'_>> for BorrowedOnlyName {
     fn compare(&self, left: &SeqRecordView<'_>, right: &SeqRecordView<'_>) -> Ordering {

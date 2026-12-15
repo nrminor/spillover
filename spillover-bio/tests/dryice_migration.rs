@@ -6,10 +6,11 @@ use std::{
 };
 
 use dryice::{
-    DryIceError, DryIceWriter, OmittedQualityCodec, QualityCodec, RawAsciiCodec, RawNameCodec,
-    RawQualityCodec, WithQuality,
+    DryIceError, DryIceWriter, OmittedQualityCodec, OmittedSequenceCodec, QualityCodec,
+    RawAsciiCodec, RawNameCodec, RawQualityCodec, WithQuality,
 };
 use spillover::{
+    FanIn, MergeConfig,
     codec::{
         Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodecCursor,
         KeyedCodecWriter, TakeOwned,
@@ -17,8 +18,10 @@ use spillover::{
     key::Keyed,
 };
 use spillover_bio::{
-    DryIceCodec, SeqRecord, SeqRecordParts, SeqRecordSink, codec::RunCompatibleWith,
-    sort::ILLUMINA_ORDER,
+    Builder, DryIceCodec, HasQuality, QualityPart, SeqRecord, SeqRecordArena, SeqRecordParts,
+    SeqRecordSink, Unchecked,
+    radix::RadixThenRefine,
+    sort::{ILLUMINA_ORDER, LONG_READ_ORDER, Reverse},
 };
 
 #[test]
@@ -86,6 +89,30 @@ fn run_writers_preserve_mismatched_length_rejection() {
 }
 
 #[test]
+fn malformed_native_run_cannot_expose_a_row_that_bio_cannot_rewrite() {
+    let mut writer = DryIceWriter::builder()
+        .inner(Vec::new())
+        .build()
+        .expect("valid configuration");
+    let malformed = dryice::SeqRecordView::from_slices(b"read", b"AC", b"!");
+    writer
+        .write_record(malformed)
+        .expect("native unchecked write");
+    let bytes = writer.finish().expect("finish native run");
+    let codec = DryIceCodec::new();
+    let mut cursor = codec.cursor(bytes.as_slice()).expect("open native run");
+    assert!(matches!(
+        cursor.advance(),
+        Err(DryIceError::MismatchedSequenceAndQualityLengths {
+            sequence_len: 2,
+            quality_len: 1,
+        })
+    ));
+    assert_eq!(cursor.with_current(|_| ()).expect("access"), None);
+    assert_eq!(cursor.take_owned().expect("materialize"), None);
+}
+
+#[test]
 fn native_output_sink_preserves_mismatched_length_rejection() {
     let record = SeqRecord::new(b"read", b"AC", b"!");
     let mut writer = DryIceWriter::builder()
@@ -134,8 +161,6 @@ impl QualityCodec for RejectingQuality {
         RawQualityCodec::decode_into(value, length, output)
     }
 }
-
-impl RunCompatibleWith<RejectingQuality, RawNameCodec> for RawAsciiCodec {}
 
 #[test]
 fn codec_rejection_rolls_back_partially_encoded_record() {
@@ -235,7 +260,9 @@ impl SeqRecordParts for CountedFields {
         self.calls[1].set(count);
         b"aC"
     }
+}
 
+impl QualityPart for CountedFields {
     fn quality(&self) -> &[u8] {
         let count = self.calls[2].get().saturating_add(1);
         self.calls[2].set(count);
@@ -260,6 +287,19 @@ fn run_writer_captures_and_writes_each_field_once() {
     assert!(!cursor.advance().expect("EOF"));
 }
 
+#[test]
+fn omitted_sequence_rejects_nonempty_input_at_write() {
+    let codec: DryIceCodec<OmittedSequenceCodec> = DryIceCodec::new().sequence_codec();
+    let mut writer = <_ as EncodeRun<SeqRecord>>::writer(&codec, Vec::new());
+    let record = SeqRecord::new(b"read", b"A", b"!");
+
+    let result = writer.write(&record);
+    assert!(matches!(
+        result,
+        Err(DryIceError::InvalidSequenceInput { .. })
+    ));
+}
+
 struct InvalidQuality;
 
 impl QualityCodec for InvalidQuality {
@@ -276,8 +316,6 @@ impl QualityCodec for InvalidQuality {
         RawQualityCodec::decode_into(value, length, output)
     }
 }
-
-impl RunCompatibleWith<InvalidQuality, RawNameCodec> for RawAsciiCodec {}
 
 #[test]
 fn construction_failure_reaches_write_and_empty_finish() {
@@ -355,4 +393,105 @@ fn io_failure_cannot_be_finished_as_success() {
         <_ as CodecWriter<SeqRecord>>::finish(writer),
         Err(DryIceError::OperationFailed)
     ));
+}
+
+struct Reversible;
+
+impl QualityCodec for Reversible {
+    type Retention = WithQuality;
+    const TYPE_TAG: [u8; 16] = *b"test:xor:qual:01";
+    const LOSSY: bool = false;
+
+    fn encode_into(value: &[u8], output: &mut Vec<u8>) -> Result<(), DryIceError> {
+        output.extend(value.iter().map(|byte| byte ^ 0x7f));
+        Ok(())
+    }
+
+    fn decode_into(value: &[u8], _: usize, output: &mut Vec<u8>) -> Result<(), DryIceError> {
+        output.extend(value.iter().map(|byte| byte ^ 0x7f));
+        Ok(())
+    }
+}
+
+type Retained<T> = DryIceCodec<RawAsciiCodec, Reversible, RawNameCodec, T>;
+
+#[test]
+fn reversible_quality_order_survives_owned_and_arena_merges() {
+    let checked: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
+    let raw: Retained<Unchecked> = DryIceCodec::new().quality_codec();
+    let mut arena = SeqRecordArena::new();
+    let mut config = MergeConfig::default();
+    config.max_fan_in = FanIn::new(2).expect("fan in");
+    let order = ILLUMINA_ORDER.then_by_quality();
+    let descending = Reverse(order.unkeyed());
+
+    for limit in [1, 96, 512] {
+        let mut packed = Builder::new()
+            .codec(checked)
+            .sort_by(order)
+            .chunk_sort(RadixThenRefine)
+            .merge_config(config.clone())
+            .max_buffer_items(limit)
+            .arena(&mut arena)
+            .build();
+        let mut exact = Builder::new()
+            .codec(raw)
+            .sort_by_unkeyed(descending)
+            .merge_config(config.clone())
+            .max_buffer_items(limit)
+            .build();
+
+        let mut expected = Vec::new();
+        for score in [b'I', b'!', b'J', b'#'].into_iter().cycle().take(288) {
+            let row = SeqRecord::new(b"row", b"A", [score]);
+            packed.push(&row).expect("admit");
+            exact.push(row).expect("push");
+            expected.push(score);
+        }
+        expected.sort_unstable();
+
+        let mut scores = Vec::new();
+        packed
+            .finish()
+            .expect("merge")
+            .items()
+            .try_for_each(|row| {
+                scores.extend_from_slice(row.quality());
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .expect("visit");
+        assert_eq!(scores, expected);
+
+        expected.reverse();
+        let decoded = exact
+            .finish()
+            .expect("merge")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read");
+        let reverse: Vec<_> = decoded
+            .iter()
+            .flat_map(QualityPart::quality)
+            .copied()
+            .collect();
+        assert_eq!(reverse, expected);
+    }
+}
+
+#[test]
+fn reversible_quality_is_width_independent() {
+    let codec: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
+    let mut arena = SeqRecordArena::new();
+    let order = LONG_READ_ORDER.then_by_quality();
+    let _packed = Builder::new()
+        .sort_by(order)
+        .chunk_sort(RadixThenRefine)
+        .codec(codec)
+        .measured_budget(1 << 20)
+        .build();
+    let _exact = Builder::new()
+        .sort_by_unkeyed(order.unkeyed())
+        .arena(&mut arena)
+        .codec(codec)
+        .measured_budget(1 << 20)
+        .build();
 }

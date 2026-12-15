@@ -6,7 +6,7 @@
 use std::{convert::Infallible, error::Error};
 
 use spillover_bio::{
-    InMemoryBuilder as Builder, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts,
+    InMemoryBuilder as Builder, QualityPart, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts,
 };
 
 fn show(record: &impl SeqRecordParts) {
@@ -34,11 +34,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     // The first sorted AA record has the lower quality bytes and is retained.
     let allocation = reads.as_ptr();
     Builder::new()
-        .sort_by_illumina()
+        .sort_by_illumina_and_quality()
         .dedup_by_sequence()
         .sort_vec(&mut reads);
     if reads.len() != 2 || reads.as_ptr() != allocation {
         return Err("deduplication did not compact two reads in place".into());
+    }
+    if reads.first().map(QualityPart::quality) != Some(b"!!".as_slice()) {
+        return Err("expected the lowest quality bytes for AA".into());
     }
     println!("Compacted collection:");
     for read in &reads {

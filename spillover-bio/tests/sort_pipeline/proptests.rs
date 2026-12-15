@@ -96,6 +96,10 @@ fn sequence_prefix_ranks(sequence: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+fn pair_sequences(pair: &ReadPair<SeqRecord>) -> (&[u8], &[u8]) {
+    (pair.r1().sequence(), pair.r2().sequence())
+}
+
 fn pair_order_fields(pair: &ReadPair<SeqRecord>) -> PairOrderFields {
     (
         pair.r1().sequence().to_vec(),
@@ -273,7 +277,11 @@ fn merge_single_record_runs_with_raw_codec(
             FanIn::new(fan_in).ok_or_else(|| TestCaseError::fail("fan-in must be at least two"))?;
         config
     };
-    let merger = RunMerger::new(DryIceCodec::new(), ILLUMINA_ORDER.unkeyed(), config);
+    let merger = RunMerger::new(
+        DryIceCodec::new(),
+        ILLUMINA_ORDER.then_by_quality().unkeyed(),
+        config,
+    );
     let runs: Vec<_> = records
         .iter()
         .enumerate()
@@ -341,7 +349,7 @@ fn radix_sorts_chunks_and_first_byte_buckets_of_63_64_and_65_records() {
                 }
             }
             let expected = record_multiplicities(&records);
-            RadixThenRefine.sort(&mut records, &ILLUMINA_ORDER);
+            RadixThenRefine.sort(&mut records, &ILLUMINA_ORDER.then_by_quality());
             assert_eq!(
                 record_multiplicities(&records),
                 expected,
@@ -374,7 +382,8 @@ fn raw_accelerated_sort_handles_fan_in_squared_plus_one_records_with_buffer_limi
             config
         };
         let mut sorter = Builder::new()
-            .sort_by_illumina()
+            .sort_by(ILLUMINA_ORDER.then_by_quality())
+            .chunk_sort(RadixThenRefine)
             .codec(DryIceCodec::new())
             .max_buffer_items(1)
             .merge_config(config)
@@ -416,7 +425,6 @@ fn raw_pair_sort_attempts_spill_when_second_pair_reaches_buffer_limit() {
         config
     };
     let mut sorter = Builder::new()
-        .codec(DryIceCodec::new())
         .sort_by_illumina_pairs()
         .max_buffer_items(2)
         .merge_config(config)
@@ -592,7 +600,8 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
     for limit in [1, 2, 3] {
         let mut compact = Builder::new()
             .codec(compact_codec)
-            .sort_by_illumina()
+            .sort_by(ILLUMINA_ORDER.then_by_quality())
+            .chunk_sort(RadixThenRefine)
             .max_buffer_items(limit)
             .build();
         for (index, (name, sequence, quality)) in [
@@ -614,7 +623,8 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
         let compact_inversions = count_sequence_quality_inversions(&compact);
         let mut dedup = Builder::new()
             .codec(compact_codec)
-            .sort_by_illumina()
+            .sort_by(ILLUMINA_ORDER.then_by_quality())
+            .chunk_sort(RadixThenRefine)
             .max_buffer_items(limit)
             .dedup_by_sequence()
             .build();
@@ -637,7 +647,8 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
 
         let mut binned = Builder::new()
             .codec(binned_codec)
-            .sort_by_illumina()
+            .sort_by(ILLUMINA_ORDER.then_by_quality())
+            .chunk_sort(RadixThenRefine)
             .max_buffer_items(limit)
             .build();
         for (index, (name, quality)) in
@@ -711,7 +722,7 @@ proptest! {
                 }
                 let expected = record_multiplicities(&records);
 
-                RadixThenRefine.sort(&mut records, &ILLUMINA_ORDER);
+                RadixThenRefine.sort(&mut records, &ILLUMINA_ORDER.then_by_quality());
 
                 prop_assert!(record_multiplicities(&records) == expected,
                     "radix chunk with {} common-prefix records and extra C-prefixed records {}", size, add_different_first_byte);
@@ -755,7 +766,7 @@ proptest! {
         let owned_count = 1_usize.checked_add(offset).expect("owned prefix fits");
 
         let mut sorter = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality()).chunk_sort(RadixThenRefine)
 .codec(DryIceCodec::new())
 .max_buffer_items(limit)
 .build();
@@ -799,7 +810,7 @@ proptest! {
         let records = records_from_sequences(sequences);
         let mut arena = SeqRecordArena::new();
         let mut sorter = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality()).chunk_sort(RadixThenRefine)
 .codec(DryIceCodec::new())
 .max_buffer_items(limit)
 .arena(&mut arena).build();
@@ -846,12 +857,10 @@ proptest! {
             .collect();
 
         let mut accelerated = Builder::new()
-.codec(DryIceCodec::new())
 .sort_by_illumina_pairs()
 .max_buffer_items(limit)
 .build();
         let mut exact = Builder::new()
-.codec(DryIceCodec::new())
 .sort_by_pair_sequence_exact()
 .max_buffer_items(limit)
 .build();
@@ -909,11 +918,11 @@ proptest! {
         };
         prop_assert!(actual == expected && actual_exact == expected,
             "raw pair sort changed mate fields or multiplicities, spill limit {}", limit);
-        prop_assert!(exact_pairs.windows(2).all(|pair| pair_order_fields(&pair[0]) <= pair_order_fields(&pair[1])),
+        prop_assert!(exact_pairs.windows(2).all(|pair| pair_sequences(&pair[0]) <= pair_sequences(&pair[1])),
             "raw exact pair sort output is out of order, spill limit {}", limit);
         prop_assert!(accelerated_pairs.windows(2).all(|pair| {
-            (sequence_prefix_ranks(pair[0].r1().sequence()), pair_order_fields(&pair[0]))
-                <= (sequence_prefix_ranks(pair[1].r1().sequence()), pair_order_fields(&pair[1]))
+            (sequence_prefix_ranks(pair[0].r1().sequence()), pair_sequences(&pair[0]))
+                <= (sequence_prefix_ranks(pair[1].r1().sequence()), pair_sequences(&pair[1]))
         }), "raw accelerated pair sort output is out of order, spill limit {}", limit);
     }
 
@@ -925,13 +934,13 @@ proptest! {
     ) {
         let records = records_from_sequences(sequences);
         let mut sequential = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality())
 .codec(DryIceCodec::new())
 .sort_with_sequential()
 .max_buffer_items(limit)
 .build();
         let mut parallel = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality())
 .codec(DryIceCodec::new())
 .sort_with_parallel()
 .max_buffer_items(limit)
@@ -970,12 +979,12 @@ proptest! {
     ) {
         let records = records_from_sequences(sequences);
         let mut accelerated = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality()).chunk_sort(RadixThenRefine)
 .codec(DryIceCodec::new())
 .max_buffer_items(limit)
 .build();
         let mut exact = Builder::new()
-.sort_by_sequence_exact()
+.sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
 .codec(DryIceCodec::new())
 .max_buffer_items(limit)
 .build();
@@ -1245,7 +1254,7 @@ proptest! {
         buffer_size in 2usize..20,
     ) {
         let mut sorter = Builder::new()
-.sort_by_illumina()
+.sort_by(ILLUMINA_ORDER.then_by_quality()).chunk_sort(RadixThenRefine)
 .codec(DryIceCodec::new())
 .max_buffer_items(buffer_size)
 .build();

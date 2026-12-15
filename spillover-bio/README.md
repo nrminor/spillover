@@ -1,33 +1,76 @@
 # spillover-bio
 
-`spillover-bio` is a genomics-focused sorting crate built on top of [ `spillover` ](https://crates.io/crates/spillover).
+`spillover-bio` sorts sequence records using [spillover](https://crates.io/crates/spillover).
+Use `Builder` to spill sorted runs to disk and `InMemoryBuilder` for batches
+that fit in memory. Applications parse input files and format output.
 
-It provides a ready-to-use disk-spilling sort pipeline for FASTQ/FASTA-style sequence records, with practical defaults for:
+## Checked records
 
-- sequence-aware sort orders (including quality tie-breaking)
-- dryice-backed temporary storage codecs
-- keyed merge acceleration for large spill-heavy workloads
-- optional adjacent deduplication strategies
-- optional arena-backed ingest for allocation-conscious callers
+For FASTA, select `.fasta()` on the run codec. The default encoding preserves
+the entire header and sequence, including case, ambiguity codes and protein
+sequences, and omits the quality field.
 
-Use root `Builder` for disk-spilling sorting and `InMemoryBuilder` for an
-entirely in-memory batch. Specialist order and codec protocols live in modules.
+```rust
+use spillover_bio::{Builder, DryIceCodec, SeqRecordArena, SeqRecordView};
 
-Builders return Core sorters configured with Bio's orders, codec compatibility, and
-deduplication. Single-read owned ingress accepts `SeqRecord`; convert borrowed views with
-`.into()` when using that path. For more allocation-sensitive ingestion paths,
-`SeqRecordArena` offers an alternate way to copy records into the sorter: the
-sorter copies each pushed record into arena storage and reuses that allocation
-across spill windows. This is not zero-copy from parser input, but it can
-amortize allocation cost after startup when records are read through reusable
-buffers.
+let mut arena = SeqRecordArena::new();
+let codec = DryIceCodec::new().fasta();
+let mut sorter = Builder::new()
+    .codec(codec)
+    .sort_by_exact_sequence()
+    .arena(&mut arena)
+    .max_buffer_items(1)
+    .build();
 
-Finished output supports owned iteration or borrowed
-`output.items().try_for_each(...)` traversal. Both share adjacent deduplication
-history. Custom orders implement Core's comparison/key traits and grant
-`CompatibleWith<C>` for each supported base codec, including an associated
-owned input type. Empty memory-only sorters use a separate `InMemory` grant.
-Custom chunk sorters implement Core's algorithm traits directly.
+let row = SeqRecordView::from_sequence(b"protein description", b"mKw*");
+sorter.push(&row)?;
+let mut output = sorter.finish()?;
+let first = output.next().ok_or("missing row")??;
+assert_eq!(first.name(), b"protein description");
+assert_eq!(first.sequence(), b"mKw*");
+```
+
+`DryIceCodec::new()` keeps unchecked FASTQ input. `.checked_fastq()` requires
+admission. Default checks reject empty sequences, quality data on FASTA and
+unequal sequence/quality lengths on FASTQ. Even unchecked FASTQ runs require
+matching lengths; two empty fields are valid. Checks do not enforce a DNA
+alphabet or a quality scale.
+
+On checked arenas, `push(&input)` captures the fields once through `AdmitRecord`.
+An overridden hook replaces its default checks completely. `push_checked(view)`
+accepts an already admitted view in the matching state. The arena copies the
+bytes and reuses its allocations; external `finish()` releases the arena before
+output is consumed. Without an arena, check owned records with `try_into_fasta()`
+or `try_into_fastq()` before pushing them by value.
+
+## Ordering and migration from Bio 1
+
+| Sequence only | Sequence, then quality bytes | Chunk order |
+|---|---|---|
+| `sort_by_sequence()` | `sort_by_sequence_and_quality()` | 38-byte packed, radix |
+| `sort_by_illumina()` | `sort_by_illumina_and_quality()` | Same 38-byte preset |
+| `sort_by_paired_end()` | `sort_by_paired_end_and_quality()` | 64-byte packed, radix |
+| `sort_by_long_read()` | `sort_by_long_read_and_quality()` | 128-byte packed, radix |
+| `sort_by_exact_sequence()` | `sort_by_exact_sequence_and_quality()` | Raw bytes, sequential |
+
+Packed orders compare a two-bit prefix first, then the complete sequence bytes.
+The prefix folds case and maps non-ACGT bases to A, so the result can differ
+from raw byte order. The record payload is unchanged by the comparison.
+Use the right column of methods to retain the old quality tiebreak, including
+`sort_by_exact_sequence_and_quality()` in place of `sort_by_sequence_exact()`.
+Generic `.sort_by(ILLUMINA_ORDER.then_by_quality())` keeps the selected chunk
+algorithm; add `.chunk_sort(RadixThenRefine)` to request radix explicitly.
+
+Sorts are not stable. Deduplication is opt-in and adjacent: choose an order
+that groups every field in the deduplication key. `.dedup_by_name()` and
+`.dedup_by_sequence()` use `FieldDedup`. `.dedup_by_sequence_and_quality()`
+requires quality. With sequence-only order the representative of a repeated
+sequence is unspecified. Ascending sequence-and-quality order keeps the
+lexicographically smallest quality bytes when deduplicating by sequence.
+For runtime selection across all three FASTQ modes, choose a `RecordDedup`
+value first and pass it to `.dedup(algorithm)`.
+
+## Pairs
 
 Whole read pairs use the same builder and sorting lifecycle:
 
@@ -59,7 +102,8 @@ Select an optional-pair order to sort complete pairs and single reads together:
 use spillover_bio::{Builder, DryIceCodec, ReadPair, SeqRecord, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
 
 let order = ILLUMINA_ORPHAN_PAIR_ORDER;
-let mut sorter = Builder::new().sort_by(order).codec(DryIceCodec::new()).build();
+let codec = DryIceCodec::new().orphan_pairs();
+let mut sorter = Builder::new().sort_by(order).codec(codec).build();
 let first = SeqRecord::new("read/1", "AC", "!!");
 let unit = ReadPair::from_optional_mates(Some(first), None);
 if let Some(unit) = unit {
@@ -74,9 +118,11 @@ for result in output {
 Complete pairs stay together; a lone R2 becomes the leading read.
 Orphan-tolerant disk sorting supports raw codecs only.
 
-`sort_by_pair_sequence_exact()` compares `(seq1, seq2, qual1, qual2, name1, name2)`.
-`sort_by_illumina_pairs()` compares a 38-byte R1 packed key first, then that full
-tuple. The 64-byte variant is `sort_by(ILLUMINA_250_PAIR_ORDER)`.
+`sort_by_pair_sequence_exact()` compares the two sequences in mate order.
+`sort_by_illumina_pairs()` compares the 38-byte R1 prefix first. Neither uses
+names or qualities as implicit tiebreaks. Use `ILLUMINA_PAIR_ORDER.then_by_quality()`
+to refine equal sequence pairs by both qualities. Generic strict-pair orders
+(including `ILLUMINA_250_PAIR_ORDER`) require `.codec(DryIceCodec::new().pairs())`.
 `sort_by_pair_name()` compares both names; `PAIR_QUALITY_ORDER` and
 `PAIR_LENGTHS_ORDER` work with `sort_by_unkeyed(...)`.
 Reversal changes ordering,
@@ -94,37 +140,46 @@ but do not establish biological pairing. Each open merge cursor eagerly retains
 both owned mates plus block buffers; the measured active-window budget is not a
 process-RSS limit.
 
-Custom orders grant each base codec they support:
+## Extensions
+
+The `experimental-builder` feature and namespace have been removed. Use the
+root builders. `SeqRecordParts` supplies `name()` and `sequence()`; implement
+`QualityPart` separately for `quality()`. `SeqRecordSink` writes quality-bearing
+records. For FASTA, visit the common fields directly. External output supports
+owned iteration and `output.items().try_for_each(...)` borrowed traversal with
+shared adjacent deduplication history.
+
+A custom external order implements Core's comparison and, for accelerated
+merging, its key traits. Grant `CompatibleWith<C>` for each complete base
+codec the order supports. There is no associated `Input`: owned input follows
+the codec cursor. Memory sorting needs no codec grant. For example:
 
 ```rust
-impl CompatibleWith<DryIceCodec> for MyOrder {
-    type Input = SeqRecord;
+use std::cmp::Ordering;
+use spillover::compare::Compare;
+use spillover_bio::{SeqRecordParts, codec::FastaCodec, sort::CompatibleWith};
+
+struct ByHeader;
+
+impl<R: SeqRecordParts + ?Sized> Compare<R> for ByHeader {
+    fn compare(&self, left: &R, right: &R) -> Ordering {
+        left.name().cmp(right.name())
+    }
 }
-impl CompatibleWith<DryIceCodec> for MyPairOrder {
-    type Input = ReadPair<SeqRecord>;
-}
+
+impl CompatibleWith<FastaCodec> for ByHeader {}
 ```
 
-A grant does not prove ordering coherence: extensions must establish it through
-encoding and repeated merges. The stable order grant determines owned input.
-Use `.arena(&mut arena).build()` for single-read arena ingress; memory-only
-collections use `InMemoryBuilder::new().sort_by(order).build_from(records)`.
+A grant does not prove ordering coherence. Choose field encodings that preserve
+the selected comparison, supplied keys and decoded bytes across repeated
+rewrites. A custom DryIce quality codec declares its `Retention`; replacing a
+quality codec cannot change whether the field is present.
 
 The default budget is 1 GiB of modeled initial-spill memory, with sequential
-chunk sorting and no deduplication. Named helpers select their established
-algorithms; the default codec is raw DryIce. Even below the spill threshold, external `finish()` serializes residual
-input. Choose `InMemoryBuilder` for codec-free sorting.
-
-An opt-in `experimental-builder` feature explores a simpler builder where the
-codec cursor determines owned input and keyed codecs are assembled internally. It
-exposes `experimental::Builder`, `experimental::CompatibleWith`, and
-`experimental::in_memory::Builder`, without changing the stable builders.
-This experimental API can change during 1.x and may become a Bio 2 candidate
-or be retired. Enable it with:
-
-```toml
-spillover-bio = { version = "1", features = ["experimental-builder"] }
-```
+chunks unless a named helper selects another algorithm. Even below the spill
+threshold, external `finish()` serializes residual input. `with_block_bytes`
+sets a soft block target; `with_max_block_bytes` limits individual block
+payloads on read and write, not the process's total memory.
 
 See [`examples/07_arena_backed_ingest.rs`](./examples/07_arena_backed_ingest.rs)
 for a small arena-backed example.

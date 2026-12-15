@@ -1225,3 +1225,108 @@ fn keyed_from_inputs_preflushes_old_window_with_heap_and_scratch() {
         "expected old-window rejection, got {result:?}"
     );
 }
+
+impl CompatibleWith<NumberCodec> for BorrowedNumberOrder<'_> {}
+
+#[test]
+fn bio_unkeyed_accepts_a_foreign_codec_and_borrowed_reversed_order() {
+    let descending = Cell::new(false);
+    let order = BorrowedNumberOrder(&descending);
+    let mut sorter = Builder::new()
+        .sort_by_unkeyed(Reverse(order))
+        .codec(NumberCodec)
+        .max_buffer_items(1)
+        .build();
+    for number in [2, 1, 3] {
+        sorter.push(Number(number)).expect("stage");
+    }
+    let output = sorter.finish().expect("merge custom codec");
+    let values: Vec<u8> = output.map(|row| row.expect("decode").0).collect();
+    assert_eq!(values, [3, 2, 1]);
+}
+
+#[derive(Clone, Copy)]
+struct SequenceRun;
+
+impl Codec for SequenceRun {
+    type Error = io::Error;
+    type Cursor<R: Read> = ByteCursor<R>;
+
+    fn cursor<R: Read>(&self, source: R) -> io::Result<Self::Cursor<R>> {
+        ByteCodec.cursor(source)
+    }
+}
+
+struct SequenceWriter<W>(ByteWriter<W>);
+
+impl EncodeRun<SeqRecordView<'_>> for SequenceRun {
+    type Writer<W: Write> = SequenceWriter<W>;
+
+    fn writer<W: Write>(&self, dest: W) -> Self::Writer<W> {
+        SequenceWriter(ByteWriter(dest))
+    }
+}
+
+impl<W: Write> CodecWriter<SeqRecordView<'_>> for SequenceWriter<W> {
+    type Error = io::Error;
+
+    fn write(&mut self, record: &SeqRecordView<'_>) -> io::Result<()> {
+        self.0.write(record.sequence())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.0.0.flush()
+    }
+}
+
+impl EncodeRun<[u8]> for SequenceRun {
+    type Writer<W: Write> = ByteWriter<W>;
+
+    fn writer<W: Write>(&self, dest: W) -> Self::Writer<W> {
+        ByteWriter(dest)
+    }
+}
+
+struct ByBases;
+impl CompatibleWith<SequenceRun> for ByBases {}
+impl Compare<[u8]> for ByBases {
+    fn compare(&self, a: &[u8], b: &[u8]) -> Ordering {
+        a.cmp(b)
+    }
+}
+impl Compare<SeqRecordView<'_>> for ByBases {
+    fn compare(&self, a: &SeqRecordView<'_>, b: &SeqRecordView<'_>) -> Ordering {
+        self.compare(a.sequence(), b.sequence())
+    }
+}
+
+#[test]
+fn unkeyed_arena_accepts_cursors_without_owned_output() {
+    let mut arena = SeqRecordArena::new();
+    macro_rules! check {
+        ($limit:ident) => {{
+            let mut sorter = Builder::new()
+                .codec(SequenceRun)
+                .sort_by_unkeyed(ByBases)
+                .arena(&mut arena)
+                .$limit(1)
+                .build();
+            for bases in [b"TG", b"AC", b"GA"] {
+                let view = SeqRecordView::new(b"id", bases, b"!!");
+                sorter.push(&view).expect("spill");
+            }
+            let sorted = sorter.finish().expect("merge");
+            let mut seen = Vec::new();
+            sorted
+                .items()
+                .try_for_each(|bases| {
+                    seen.push(bases.to_vec());
+                    Ok::<(), Infallible>(())
+                })
+                .expect("visit borrowed fields");
+            assert_eq!(seen, [b"AC", b"GA", b"TG"]);
+        }};
+    }
+    check!(max_buffer_items);
+    check!(measured_budget);
+}

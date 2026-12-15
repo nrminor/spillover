@@ -17,7 +17,7 @@ use spillover::{
 };
 
 use super::{DryIceCodec, KeyedDryIceCodec, ReaderAdapter, WriterAdapter};
-use crate::record::{ReadPair, SeqRecord, SeqRecordParts};
+use crate::record::{QualityPart, ReadPair, SeqRecord};
 
 /// Frames nonempty pairs and single reads over raw `DryIce` temporary runs.
 ///
@@ -242,7 +242,6 @@ impl<T> Position<T> {
 type Unit = ReadPair<SeqRecord, Option<SeqRecord>>;
 
 impl OrphanPairCodec<DryIceCodec> {
-    #[cfg(feature = "experimental-builder")]
     pub(crate) fn with_record_key<K: RecordKey>(self) -> OrphanPairCodec<KeyedDryIceCodec<K>> {
         let keyed_codec = self.0.with_record_key();
         OrphanPairCodec::new(keyed_codec)
@@ -256,7 +255,7 @@ impl OrphanPairCodec<DryIceCodec> {
 impl<K: RecordKey> OrphanPairCodec<KeyedDryIceCodec<K>> {
     fn physical_codec(self) -> KeyedDryIceCodec<FrameKey<K>> {
         KeyedDryIceCodec {
-            target_block_records: self.0.target_block_records,
+            settings: self.0.settings,
             _codecs: PhantomData,
         }
     }
@@ -473,7 +472,7 @@ pub struct OrphanWriter<W> {
     inner: WriterAdapter<W, RawAsciiCodec, RawQualityCodec, RawNameCodec, FrameTag>,
 }
 
-impl<W: Write, R: SeqRecordParts> CodecWriter<ReadPair<R, Option<R>>> for OrphanWriter<W> {
+impl<W: Write, R: QualityPart> CodecWriter<ReadPair<R, Option<R>>> for OrphanWriter<W> {
     type Error = OrphanPairCodecError;
 
     fn write(&mut self, unit: &ReadPair<R, Option<R>>) -> Result<(), Self::Error> {
@@ -497,7 +496,7 @@ impl<W: Write, R: SeqRecordParts> CodecWriter<ReadPair<R, Option<R>>> for Orphan
     }
 }
 
-impl<R: SeqRecordParts> EncodeRun<ReadPair<R, Option<R>>> for OrphanPairCodec<DryIceCodec> {
+impl<R: QualityPart> EncodeRun<ReadPair<R, Option<R>>> for OrphanPairCodec<DryIceCodec> {
     type Writer<W: Write> = OrphanWriter<W>;
 
     fn writer<W: Write>(&self, dest: W) -> Self::Writer<W> {
@@ -513,7 +512,7 @@ pub struct OrphanKeyedWriter<W, K> {
     inner: WriterAdapter<W, RawAsciiCodec, RawQualityCodec, RawNameCodec, FrameKey<K>>,
 }
 
-impl<W: Write, R: SeqRecordParts, K: RecordKey + Clone> KeyedCodecWriter<ReadPair<R, Option<R>>, K>
+impl<W: Write, R: QualityPart, K: RecordKey + Clone> KeyedCodecWriter<ReadPair<R, Option<R>>, K>
     for OrphanKeyedWriter<W, K>
 {
     type Error = OrphanPairCodecError;
@@ -549,7 +548,7 @@ impl<W: Write, R: SeqRecordParts, K: RecordKey + Clone> KeyedCodecWriter<ReadPai
     }
 }
 
-impl<R: SeqRecordParts, K: RecordKey + Clone> EncodeKeyedRun<ReadPair<R, Option<R>>>
+impl<R: QualityPart, K: RecordKey + Clone> EncodeKeyedRun<ReadPair<R, Option<R>>>
     for OrphanPairCodec<KeyedDryIceCodec<K>>
 {
     type KeyedWriter<W: Write> = OrphanKeyedWriter<W, K>;
@@ -570,8 +569,7 @@ impl OrphanPairCodec<super::DryIceCodec> {
         O: spillover::key::KeyedOrder,
         O::StoredKey: dryice::RecordKey,
     {
-        let keyed_codec = self.0.with_record_key();
-        OrphanPairCodec::new(keyed_codec)
+        self.with_record_key()
     }
 }
 

@@ -56,16 +56,21 @@ fn tolerant_exact_order_uses_field_major_priority() {
             *later = b"A";
         }
         let right = optional_views(fields).expect("leading read");
-        assert_eq!(
-            order.compare(&left, &right),
-            Ordering::Less,
-            "field {position}"
-        );
-        assert_eq!(
-            order.compare(&right, &left),
-            Ordering::Greater,
-            "field {position}"
-        );
+        let sequence = if position < 2 {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        };
+        let quality = if position < 4 {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        };
+        let refined = order.then_by_quality();
+        assert_eq!(order.compare(&left, &right), sequence);
+        assert_eq!(order.compare(&right, &left), sequence.reverse());
+        assert_eq!(refined.compare(&left, &right), quality);
+        assert_eq!(refined.compare(&right, &left), quality.reverse());
     }
 
     let first_late = SeqRecordView::new(b"z", b"A", b"z");
@@ -319,14 +324,24 @@ fn exact_order_compares_every_field_in_selected_priority() {
             *later = b"A";
         }
         let right = pair(fields);
-        assert_eq!(
-            PAIR_SEQUENCE_EXACT_ORDER.compare(&left, &right),
+        let sequence = if position < 2 {
             Ordering::Less
-        );
+        } else {
+            Ordering::Equal
+        };
+        let quality = if position < 4 {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        };
+        let refined = PAIR_SEQUENCE_EXACT_ORDER.then_by_quality();
+        assert_eq!(PAIR_SEQUENCE_EXACT_ORDER.compare(&left, &right), sequence);
         assert_eq!(
             PAIR_SEQUENCE_EXACT_ORDER.compare(&right, &left),
-            Ordering::Greater
+            sequence.reverse()
         );
+        assert_eq!(refined.compare(&left, &right), quality);
+        assert_eq!(refined.compare(&right, &left), quality.reverse());
     }
     assert_eq!(
         PAIR_SEQUENCE_EXACT_ORDER.compare(&left, &left),

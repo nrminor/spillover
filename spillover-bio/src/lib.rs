@@ -8,10 +8,6 @@
 //! Use [`Builder`] for disk-spilling sorting and [`InMemoryBuilder`] when
 //! the input fits in memory. Extension protocols remain in their modules.
 
-/// Opt-in builders exploring a simpler codec-owned construction model.
-#[cfg(feature = "experimental-builder")]
-pub mod experimental;
-
 pub mod codec;
 pub mod key;
 pub mod radix;
@@ -21,7 +17,10 @@ pub mod sort;
 #[doc(inline)]
 pub use codec::{DryIceCodec, PairCodecError};
 #[doc(inline)]
-pub use record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView};
+pub use record::{
+    AdmitRecord, HasQuality, NoQuality, QualityPart, ReadPair, SeqRecord, SeqRecordArena,
+    SeqRecordParts, SeqRecordView, Unchecked, ValidationError,
+};
 #[doc(inline)]
 pub use sort::in_memory::Builder as InMemoryBuilder;
 #[doc(inline)]

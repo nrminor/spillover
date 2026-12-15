@@ -166,7 +166,7 @@ fn zero_padded_packed_ties_refine_by_raw_sequence() {
 fn identical_sequences_refine_by_quality() {
     let order = SequenceOrder::<1>;
     assert_record_order(
-        &order,
+        &order.then_by_quality(),
         &rec(b"ACGT", b"!!!!"),
         &rec(b"ACGT", b"IIII"),
         Ordering::Less,

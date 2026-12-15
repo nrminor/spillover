@@ -38,7 +38,8 @@ fn arena_keyed_sorter_sorts_borrowed_record_views() {
 fn arena_keyed_radix_chunk_preserves_record_identity() {
     let mut arena = SeqRecordArena::new();
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(65)
         .arena(&mut arena)
@@ -71,10 +72,11 @@ fn arena_keyed_radix_chunk_preserves_record_identity() {
 }
 
 #[test]
-fn arena_keyed_default_radix_spills_follow_complete_sequence_order_above_fallback() {
+fn arena_keyed_quality_radix_spills_follow_complete_sequence_order_above_fallback() {
     let mut arena = SeqRecordArena::new();
     let mut sorter = Builder::new()
-        .sort_by_illumina()
+        .sort_by(ILLUMINA_ORDER.then_by_quality())
+        .chunk_sort(RadixThenRefine)
         .codec(DryIceCodec::new())
         .max_buffer_items(65)
         .arena(&mut arena)

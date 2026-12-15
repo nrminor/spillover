@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use spillover_bio::{
-    Builder, DryIceCodec, SeqRecordArena, SeqRecordParts, SeqRecordSink, SeqRecordView,
+    Builder, DryIceCodec, QualityPart, SeqRecordArena, SeqRecordSink, SeqRecordView,
 };
 
 struct ParserRecord<'a> {
@@ -25,7 +25,7 @@ struct TabSeparated<W> {
 impl<W: Write> SeqRecordSink for TabSeparated<W> {
     type Error = io::Error;
 
-    fn write_record<R: SeqRecordParts + ?Sized>(&mut self, record: &R) -> io::Result<()> {
+    fn write_record<R: QualityPart + ?Sized>(&mut self, record: &R) -> io::Result<()> {
         self.writer.write_all(record.name())?;
         self.writer.write_all(b"\t")?;
         self.writer.write_all(record.sequence())?;

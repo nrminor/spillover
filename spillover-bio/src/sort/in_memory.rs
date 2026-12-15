@@ -96,33 +96,38 @@
 //! let sorter = Builder::new().sort_by_illumina_pairs().arena(&mut arena).build();
 //! ```
 //! ```compile_fail
-//! use spillover_bio::InMemoryBuilder as Builder;
-//! let sorter = Builder::new().sort_by_illumina_pairs().dedup_by_sequence().build();
+//! use spillover_bio::{InMemoryBuilder as Builder, ReadPair, SeqRecord};
+//! let records: Vec<ReadPair<SeqRecord>> = Vec::new();
+//! let sorter = Builder::new().sort_by_illumina_pairs().dedup_by_sequence().build_from(records);
 //! ```
 //! Disk settings are not available:
 //! ```compile_fail
-//! use spillover_bio::{DryIceCodec, InMemoryBuilder as Builder};
-//! let sorter = Builder::new().sort_by_name().codec(DryIceCodec::new()).build();
+//! use spillover_bio::{DryIceCodec, InMemoryBuilder as Builder, SeqRecord};
+//! let records: Vec<SeqRecord> = Vec::new();
+//! let sorter = Builder::new().sort_by_name().codec(DryIceCodec::new()).build_from(records);
 //! ```
 //! ```compile_fail
-//! use spillover_bio::InMemoryBuilder as Builder;
-//! let sorter = Builder::new().sort_by_name().measured_budget(1024).build();
+//! use spillover_bio::{InMemoryBuilder as Builder, SeqRecord};
+//! let records: Vec<SeqRecord> = Vec::new();
+//! let sorter = Builder::new().sort_by_name().measured_budget(1024).build_from(records);
 //! ```
 //! ```compile_fail
 //! use spillover::MergeConfig;
-//! use spillover_bio::InMemoryBuilder as Builder;
-//! let sorter = Builder::new().sort_by_name().merge_config(MergeConfig::default()).build();
+//! use spillover_bio::{InMemoryBuilder as Builder, SeqRecord};
+//! let records: Vec<SeqRecord> = Vec::new();
+//! let sorter = Builder::new().sort_by_name().merge_config(MergeConfig::default()).build_from(records);
 //! ```
 
-use super::{
-    ArenaStorage, CompatibleWith, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER,
-    LONG_READ_ORDER, LengthOrder, NAME_ORDER, NameOrder, OwnedStorage, PAIR_NAME_ORDER,
-    PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER, PairNameOrder, PairSequenceExactOrder,
-    PairSequenceOrder, RecordDedup, SequenceOrder, UnkeyedSequenceOrder,
+use super::builder::{ArenaStorage, OwnedStorage};
+use crate::sort::{
+    FieldDedup, ILLUMINA_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, LONG_READ_ORDER, LengthOrder,
+    NAME_ORDER, NameOrder, PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER,
+    PairNameOrder, PairSequenceExactOrder, PairSequenceOrder, RecordDedup, SequenceOrder,
+    ThenQuality, UnkeyedSequenceOrder,
 };
 use crate::{
     radix::RadixThenRefine,
-    record::{SeqRecord, SeqRecordArena, SeqRecordView},
+    record::{SeqRecordArena, SeqRecordView, Window},
 };
 use spillover::{
     chunk::{ChunkSorter, Sequential},
@@ -130,10 +135,6 @@ use spillover::{
     dedup::{AdjacentDeduplicator, NoDedup},
     sorter::in_memory as core,
 };
-
-/// Configuration marker for empty memory-only sorter construction.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct InMemory;
 
 /// Configure a memory-only sorter or sort an existing collection.
 pub struct Builder<O = (), D = NoDedup, CS = Sequential, S = OwnedStorage> {
@@ -159,8 +160,7 @@ impl Default for Builder {
 }
 
 impl<D, CS, S> Builder<(), D, CS, S> {
-    /// Select an order. Collections only require [`Compare`]; `build` also
-    /// uses [`CompatibleWith<InMemory>`] to infer the owned input.
+    /// Select an order for the input collection.
     #[must_use]
     pub fn sort_by<O>(self, order: O) -> Builder<O, D, CS, S> {
         Builder {
@@ -169,32 +169,87 @@ impl<D, CS, S> Builder<(), D, CS, S> {
         }
     }
 
-    /// Sort single reads using the 150-base packed sequence order.
+    /// Sort single reads by 38-byte packed key, then full sequence bytes.
+    #[must_use]
+    pub fn sort_by_sequence(self) -> Builder<SequenceOrder<38>, D, RadixThenRefine<38>, S> {
+        let selected = self.sort_by(ILLUMINA_ORDER);
+        selected.chunk_sort(RadixThenRefine)
+    }
+
+    /// Sort single reads by 38-byte packed key, then full sequence bytes.
+    /// Compare quality bytes only when the full sequences tie.
+    #[must_use]
+    pub fn sort_by_sequence_and_quality(
+        self,
+    ) -> Builder<ThenQuality<SequenceOrder<38>>, D, RadixThenRefine<38>, S> {
+        let selected = self.sort_by(ILLUMINA_ORDER.then_by_quality());
+        selected.chunk_sort(RadixThenRefine)
+    }
+
+    /// Alias for [`Self::sort_by_sequence`].
     #[must_use]
     pub fn sort_by_illumina(self) -> Builder<SequenceOrder<38>, D, RadixThenRefine<38>, S> {
-        let builder = self.sort_by(ILLUMINA_ORDER);
-        builder.chunk_sort(RadixThenRefine)
+        self.sort_by_sequence()
     }
 
-    /// Sort single reads using the 250-base packed sequence order.
+    /// Alias for [`Self::sort_by_sequence_and_quality`].
+    /// Compare quality bytes only when the full sequences tie.
+    #[must_use]
+    pub fn sort_by_illumina_and_quality(
+        self,
+    ) -> Builder<ThenQuality<SequenceOrder<38>>, D, RadixThenRefine<38>, S> {
+        self.sort_by_sequence_and_quality()
+    }
+
+    /// Sort single reads by 64-byte packed key, then full sequence bytes.
     #[must_use]
     pub fn sort_by_paired_end(self) -> Builder<SequenceOrder<64>, D, RadixThenRefine<64>, S> {
-        let builder = self.sort_by(PAIRED_END_ORDER);
-        builder.chunk_sort(RadixThenRefine)
+        let selected = self.sort_by(PAIRED_END_ORDER);
+        selected.chunk_sort(RadixThenRefine)
     }
 
-    /// Sort single reads using the long-read packed sequence order.
+    /// Sort single reads by 64-byte packed key, then full sequence bytes.
+    /// Compare quality bytes only when the full sequences tie.
+    #[must_use]
+    pub fn sort_by_paired_end_and_quality(
+        self,
+    ) -> Builder<ThenQuality<SequenceOrder<64>>, D, RadixThenRefine<64>, S> {
+        let selected = self.sort_by(PAIRED_END_ORDER.then_by_quality());
+        selected.chunk_sort(RadixThenRefine)
+    }
+
+    /// Sort single reads by 128-byte packed key, then full sequence bytes.
     #[must_use]
     pub fn sort_by_long_read(self) -> Builder<SequenceOrder<128>, D, RadixThenRefine<128>, S> {
-        let builder = self.sort_by(LONG_READ_ORDER);
-        builder.chunk_sort(RadixThenRefine)
+        let selected = self.sort_by(LONG_READ_ORDER);
+        selected.chunk_sort(RadixThenRefine)
     }
 
-    /// Sort by exact raw sequence and quality, using sequential comparison.
+    /// Sort single reads by 128-byte packed key, then full sequence bytes.
+    /// Compare quality bytes only when the full sequences tie.
     #[must_use]
-    pub fn sort_by_sequence_exact(self) -> Builder<UnkeyedSequenceOrder, D, Sequential, S> {
-        let builder = self.sort_by(UnkeyedSequenceOrder);
-        builder.sort_with_sequential()
+    pub fn sort_by_long_read_and_quality(
+        self,
+    ) -> Builder<ThenQuality<SequenceOrder<128>>, D, RadixThenRefine<128>, S> {
+        let selected = self.sort_by(LONG_READ_ORDER.then_by_quality());
+        selected.chunk_sort(RadixThenRefine)
+    }
+
+    /// Sort by exact sequence bytes using sequential chunks.
+    #[must_use]
+    pub fn sort_by_exact_sequence(self) -> Builder<UnkeyedSequenceOrder, D, Sequential, S> {
+        let selected = self.sort_by(UnkeyedSequenceOrder);
+        selected.chunk_sort(Sequential)
+    }
+
+    /// Sort by exact sequence bytes using sequential chunks.
+    /// Compare quality bytes only when the full sequences tie.
+    #[must_use]
+    pub fn sort_by_exact_sequence_and_quality(
+        self,
+    ) -> Builder<ThenQuality<UnkeyedSequenceOrder>, D, Sequential, S> {
+        let selected = self.sort_by(UnkeyedSequenceOrder.then_by_quality());
+        selected.chunk_sort(Sequential)
     }
 
     /// Sort by name.
@@ -216,7 +271,7 @@ impl<D, CS, S> Builder<(), D, CS, S> {
         builder.sort_with_sequential()
     }
 
-    /// Sort whole pairs by exact sequence, quality, and name.
+    /// Sort whole pairs by their two complete sequences.
     #[must_use]
     pub fn sort_by_pair_sequence_exact(self) -> Builder<PairSequenceExactOrder, D, Sequential, S> {
         let builder = self.sort_by(PAIR_SEQUENCE_EXACT_ORDER);
@@ -264,14 +319,14 @@ impl<O, D, CS, S> Builder<O, D, CS, S> {
 
     /// Deduplicate adjacent single reads by name.
     #[must_use]
-    pub fn dedup_by_name(self) -> Builder<O, RecordDedup, CS, S> {
-        self.dedup(RecordDedup::by_name())
+    pub fn dedup_by_name(self) -> Builder<O, FieldDedup, CS, S> {
+        self.dedup(FieldDedup::by_name())
     }
 
     /// Deduplicate adjacent single reads by sequence.
     #[must_use]
-    pub fn dedup_by_sequence(self) -> Builder<O, RecordDedup, CS, S> {
-        self.dedup(RecordDedup::by_sequence())
+    pub fn dedup_by_sequence(self) -> Builder<O, FieldDedup, CS, S> {
+        self.dedup(FieldDedup::by_sequence())
     }
 
     /// Deduplicate adjacent single reads by sequence and quality.
@@ -282,15 +337,6 @@ impl<O, D, CS, S> Builder<O, D, CS, S> {
 }
 
 impl<O, D, CS> Builder<O, D, CS> {
-    /// Use caller-owned scratch storage, cleared at build while retaining capacity.
-    #[must_use]
-    pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<O, D, CS, ArenaStorage<'_>> {
-        Builder {
-            core: self.core,
-            storage: ArenaStorage { arena },
-        }
-    }
-
     /// Sort and deduplicate a vector in place, retaining its allocation.
     pub fn sort_vec<R>(self, records: &mut Vec<R>)
     where
@@ -324,28 +370,41 @@ impl<O, CS> Builder<O, NoDedup, CS> {
     }
 }
 
-impl<O, D, CS> Builder<O, D, CS>
-where
-    O: CompatibleWith<InMemory> + Compare<O::Input>,
-    D: AdjacentDeduplicator<O::Input>,
-    CS: ChunkSorter<O::Input, O>,
-{
-    /// Build an owned sorter, inferring its input from the order.
+impl<O, D, CS> Builder<O, D, CS> {
+    /// Build an empty sorter whose input is inferred from subsequent use.
     #[must_use]
-    pub fn build(self) -> core::Sorter<Vec<O::Input>, O, D, CS> {
+    pub fn build<R>(self) -> core::Sorter<Vec<R>, O, D, CS>
+    where
+        O: Compare<R>,
+        D: AdjacentDeduplicator<R>,
+        CS: ChunkSorter<R, O>,
+    {
         self.core.build()
+    }
+}
+
+impl<O, D, CS> Builder<O, D, CS> {
+    /// Select caller-owned arena storage, clearing it when the sorter is built.
+    #[must_use]
+    pub fn arena(self, arena: &mut SeqRecordArena) -> Builder<O, D, CS, ArenaStorage<'_>> {
+        let storage = ArenaStorage(arena);
+        Builder {
+            core: self.core,
+            storage,
+        }
     }
 }
 
 impl<'a, O, D, CS> Builder<O, D, CS, ArenaStorage<'a>>
 where
-    O: CompatibleWith<InMemory, Input = SeqRecord> + Compare<SeqRecordView<'a>>,
+    O: Compare<SeqRecordView<'a>>,
     CS: ChunkSorter<SeqRecordView<'a>, O>,
     D: AdjacentDeduplicator<SeqRecordView<'a>>,
 {
-    /// Build an arena sorter. Its output borrows the arena.
+    /// Build an in-memory sorter using the selected arena.
     #[must_use]
-    pub fn build(self) -> core::Sorter<&'a mut SeqRecordArena, O, D, CS> {
-        self.core.build_in(self.storage.arena)
+    pub fn build(self) -> core::Sorter<&'a mut Window, O, D, CS> {
+        let window = Window::borrow(self.storage.0);
+        self.core.build_in(window)
     }
 }

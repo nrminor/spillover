@@ -21,7 +21,7 @@ use crate::{key::PackedSequenceKey, record::SeqRecordParts};
 /// The const parameter `N` is the packed key width in bytes.
 /// Records are sorted by 2-bit-packed sequence bytes first
 /// (O(n×N) radix passes), then equal-key groups are refined
-/// with the full comparator (quality tiebreaking) via
+/// with the full comparator (including any explicit tiebreak) via
 /// comparison sort.
 ///
 /// This is not a general-purpose comparator sort. It imposes
@@ -35,6 +35,15 @@ use crate::{key::PackedSequenceKey, record::SeqRecordParts};
 /// ordering, name or length ordering, or arbitrary custom
 /// comparators.
 ///
+/// ```compile_fail
+/// use spillover_bio::{InMemoryBuilder, SeqRecord, radix::RadixThenRefine};
+/// use spillover_bio::sort::{ILLUMINA_ORDER, Reverse};
+/// let mut rows: Vec<SeqRecord> = Vec::new();
+/// let algorithm: RadixThenRefine<38> = RadixThenRefine;
+/// InMemoryBuilder::new().sort_by(Reverse(ILLUMINA_ORDER))
+///     .chunk_sort(algorithm).sort_vec(&mut rows);
+/// ```
+///
 /// For small groups (at or below the insertion threshold), the radix
 /// sort falls through to comparison sort directly, avoiding
 /// the overhead of counting and partitioning for tiny slices.
@@ -46,6 +55,10 @@ pub struct RadixThenRefine<const N: usize>;
 /// a 256-bucket counting pass vs. a short comparison sort.
 const INSERTION_THRESHOLD: usize = 64;
 const BUCKETS: usize = 256;
+#[cfg(test)]
+std::thread_local! {
+    static PARTITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 type BucketTable = [usize; BUCKETS];
 
 struct TemporaryEntry<const N: usize> {
@@ -86,6 +99,10 @@ pub(crate) fn sort_entries<const N: usize, E>(
         return;
     }
 
+    #[cfg(test)]
+    if byte_pos == 0 {
+        PARTITIONS.set(PARTITIONS.get().saturating_add(1));
+    }
     // Every entry contributes to exactly one bucket, so each count and the
     // sum of all counts are bounded by entries.len().
     let mut counts: BucketTable = [0; BUCKETS];
@@ -189,9 +206,118 @@ impl<const N: usize> RadixThenRefine<N> {
 mod tests {
     use super::*;
     use crate::record::SeqRecord;
-    use crate::sort::SequenceOrder;
+    use crate::sort::{ILLUMINA_ORDER, SequenceOrder};
+    use crate::{Builder, DryIceCodec, InMemoryBuilder, SeqRecordArena};
     use spillover::chunk::ChunkSorter;
     use spillover::compare::Compare;
+
+    #[test]
+    fn count_actual_radix_partitions() {
+        let order = ILLUMINA_ORDER.then_by_quality();
+        let mut arena = SeqRecordArena::new();
+        let codec = DryIceCodec::new().checked_fastq();
+        let mut checked = Builder::new()
+            .codec(codec)
+            .sort_by(order)
+            .chunk_sort(RadixThenRefine)
+            .arena(&mut arena)
+            .max_buffer_items(96)
+            .build();
+        let sequential = Builder::new().sort_by(order);
+        let mut default = sequential.max_buffer_items(96).build();
+        let mut named = Builder::new()
+            .sort_by_illumina()
+            .max_buffer_items(96)
+            .build();
+        let mut rows = Vec::new();
+
+        for n in (0..288).rev() {
+            let seq = if n % 3 == 0 { b"AA" } else { b"AC" };
+            let quality = [u8::try_from(n % 77 + 33).expect("score"), b'#'];
+            rows.push(SeqRecord::new(b"name", seq, quality));
+        }
+        PARTITIONS.set(0);
+        for row in &rows {
+            default.push(row.clone()).expect("generic");
+        }
+        let output = default.finish().expect("default merge");
+        assert_eq!(PARTITIONS.get(), 0);
+        let expected = output.collect::<Result<Vec<_>, _>>().expect("results");
+
+        for row in &rows {
+            named.push(row.clone()).expect("named");
+        }
+        let _runs = named.finish().expect("named merge");
+        assert_eq!(PARTITIONS.replace(0), 3);
+
+        for row in &rows {
+            checked.push(row).expect("checked");
+        }
+        let output = checked.finish().expect("checked merge");
+        assert_eq!(PARTITIONS.replace(0), 3);
+        let actual = output
+            .collect::<Result<Vec<_>, _>>()
+            .expect("checked results");
+        assert_eq!(actual.len(), rows.len());
+        for (row, reference) in actual.iter().zip(&expected) {
+            assert_eq!(row.sequence(), reference.sequence());
+            assert_eq!(row.quality(), reference.quality());
+        }
+        InMemoryBuilder::new()
+            .sort_by(order)
+            .chunk_sort(RadixThenRefine)
+            .sort_vec(&mut rows);
+        assert_eq!(PARTITIONS.replace(0), 1);
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn named_sequence_orders_preserve_fields_and_chunk_algorithm() {
+        let mut rows = Vec::new();
+        for n in (0..192).rev() {
+            let bases = if n % 2 == 0 { b"AC" } else { b"AA" };
+            let score = u8::try_from(n % 70 + 33).expect("score");
+            rows.push(SeqRecord::new(b"row", bases, [score, b'!']));
+        }
+        let mut expected = rows.clone();
+        expected.sort_unstable_by(seq_qual_cmp);
+
+        macro_rules! check {
+            ($method:ident, $partitions:expr, $quality:expr) => {{
+                PARTITIONS.set(0);
+                let builder = Builder::new().$method();
+                let mut sorter = builder.max_buffer_items(96).build();
+                for row in &rows {
+                    sorter.push(row.clone()).expect("stage row");
+                }
+                let output = sorter.finish().expect("merge");
+                assert_eq!(PARTITIONS.replace(0), 2 * $partitions);
+                let disk = output.collect::<Result<Vec<_>, _>>().expect("read");
+
+                let mut memory = rows.clone();
+                InMemoryBuilder::new().$method().sort_vec(&mut memory);
+                assert_eq!(PARTITIONS.replace(0), $partitions);
+                for mut result in [disk, memory] {
+                    if !$quality {
+                        assert!(result.is_sorted_by(|a, b| a.sequence() <= b.sequence()));
+                        result.sort_unstable_by(seq_qual_cmp);
+                    }
+                    assert_eq!(result, expected);
+                }
+            }};
+        }
+
+        check!(sort_by_sequence, 1, false);
+        check!(sort_by_illumina, 1, false);
+        check!(sort_by_paired_end, 1, false);
+        check!(sort_by_long_read, 1, false);
+        check!(sort_by_sequence_and_quality, 1, true);
+        check!(sort_by_illumina_and_quality, 1, true);
+        check!(sort_by_paired_end_and_quality, 1, true);
+        check!(sort_by_long_read_and_quality, 1, true);
+        check!(sort_by_exact_sequence, 0, false);
+        check!(sort_by_exact_sequence_and_quality, 0, true);
+    }
 
     fn make_record(name: &[u8], seq: &[u8], qual: &[u8]) -> SeqRecord {
         SeqRecord::new(name, seq, qual)
@@ -408,7 +534,7 @@ mod tests {
             .collect();
 
         let mut expected = records.clone();
-        let order = SequenceOrder::<3>;
+        let order = SequenceOrder::<3>.then_by_quality();
         let cmp = |a: &SeqRecord, b: &SeqRecord| order.compare(a, b);
 
         // Use more than INSERTION_THRESHOLD records so this exercises radix

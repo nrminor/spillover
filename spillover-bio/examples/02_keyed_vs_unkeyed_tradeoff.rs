@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // `sort_by_illumina()` is the high-throughput path for ordinary Illumina
     // reads. It uses a compact packed sequence key and radix chunk sorting, then
-    // refines ties with the full sequence/quality comparator.
+    // refines ties with the full sequence bytes.
     let illumina_start = Instant::now();
     let mut illumina = Builder::new()
         .sort_by_illumina()
@@ -58,14 +58,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let illumina_out: Vec<SeqRecord> = illumina.finish()?.collect::<Result<Vec<_>, _>>()?;
     let illumina_elapsed = illumina_start.elapsed();
 
-    // `sort_by_sequence_exact()` is the boring, literal order: raw sequence bytes
-    // followed by raw quality bytes. It is the right choice when exact byte
+    // `sort_by_exact_sequence()` is the boring, literal order: raw sequence bytes
+    // without a packed prefix. It is the right choice when exact byte
     // lexicographic ordering matters, but it uses the full-record unkeyed path and
     // sequential comparison sorting, so it may be slower on large spill-heavy
     // Illumina datasets than the compact keyed path above.
     let exact_start = Instant::now();
     let mut exact = Builder::new()
-        .sort_by_sequence_exact()
+        .sort_by_exact_sequence()
         .codec(DryIceCodec::new())
         .max_buffer_items(256)
         .build();

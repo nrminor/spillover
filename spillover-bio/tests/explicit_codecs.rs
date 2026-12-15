@@ -1,19 +1,26 @@
 //! Construction follows the selected run format rather than an order's input default.
 
-use spillover_bio::experimental::{Builder, CompatibleWith};
-use std::{cmp::Ordering, io::Read};
+use std::{
+    cmp::Ordering,
+    fs::File,
+    io::{BufReader, Read},
+};
 
-use dryice::{Bytes8Key, NameCodec, QualityCodec, SequenceCodec, TwoBitExactCodec};
+use dryice::{
+    Bytes8Key, NameCodec, OmittedQualityCodec, QualityCodec, RawAsciiCodec, RawNameCodec,
+    RawQualityCodec, SequenceCodec, TwoBitExactCodec,
+};
 use spillover::{
     compare::Compare,
     key::{DeriveKey, EstimateKeyMemory, KeyMemory, KeyedOrder},
 };
 use spillover_bio::{
-    DryIceCodec, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView,
-    codec::{DecodedRecord, PairCodec},
+    Builder, DryIceCodec, HasQuality, NoQuality, ReadPair, SeqRecord, SeqRecordArena,
+    SeqRecordParts, SeqRecordView,
+    codec::{DecodedRecord, FastaCodec, FastqCodec, PairCodec},
     sort::{
-        ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ILLUMINA_PAIR_ORDER, LENGTH_ORDER, NAME_ORDER,
-        ORPHAN_PAIR_NAME_ORDER, PAIR_NAME_ORDER, Reverse,
+        CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ILLUMINA_PAIR_ORDER,
+        LENGTH_ORDER, NAME_ORDER, ORPHAN_PAIR_NAME_ORDER, PAIR_NAME_ORDER, Reverse,
     },
 };
 
@@ -130,16 +137,14 @@ fn nonraw_grants_work_keyed_directly_generically_and_in_reverse() {
 #[derive(Clone, Copy)]
 struct BorrowedLength;
 
-impl Compare<SeqRecordView<'_>> for BorrowedLength {
-    fn compare(&self, left: &SeqRecordView<'_>, right: &SeqRecordView<'_>) -> Ordering {
+impl<T> Compare<SeqRecordView<'_, T>> for BorrowedLength {
+    fn compare(&self, left: &SeqRecordView<'_, T>, right: &SeqRecordView<'_, T>) -> Ordering {
         LENGTH_ORDER.compare(left, right)
     }
 }
 
 impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
     Compare<DecodedRecord<R, S, Q, N, K>> for BorrowedLength
-where
-    DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
 {
     fn compare(
         &self,
@@ -158,18 +163,102 @@ impl KeyedOrder for BorrowedLength {
     }
 }
 
-impl DeriveKey<SeqRecordView<'_>> for BorrowedLength {
-    fn derive_key(&self, view: &SeqRecordView<'_>) -> Bytes8Key {
+impl<T> DeriveKey<SeqRecordView<'_, T>> for BorrowedLength {
+    fn derive_key(&self, view: &SeqRecordView<'_, T>) -> Bytes8Key {
         LENGTH_ORDER.derive_key(view)
     }
 }
 
-impl CompatibleWith<DryIceCodec> for BorrowedLength {}
+impl<T> CompatibleWith<FastqCodec<T>> for BorrowedLength {}
 
-impl EstimateKeyMemory<SeqRecordView<'_>> for BorrowedLength {
-    fn estimate_key_memory(&self, _: &SeqRecordView<'_>) -> KeyMemory {
+impl<T> EstimateKeyMemory<SeqRecordView<'_, T>> for BorrowedLength {
+    fn estimate_key_memory(&self, view: &SeqRecordView<'_, T>) -> KeyMemory {
+        assert!(
+            !view.sequence().is_empty(),
+            "empty input reached estimation"
+        );
         KeyMemory::NONE
     }
+}
+
+impl CompatibleWith<FastaCodec> for BorrowedLength {}
+
+type DecodedFasta =
+    DecodedRecord<BufReader<File>, RawAsciiCodec, OmittedQualityCodec, RawNameCodec, Bytes8Key>;
+
+fn sort_checked_lengths<O>(
+    order: O,
+    arena: &mut SeqRecordArena,
+) -> Result<Vec<SeqRecord<NoQuality>>, Box<dyn std::error::Error>>
+where
+    O: CompatibleWith<FastaCodec>
+        + Compare<DecodedFasta>
+        + for<'v> Compare<SeqRecordView<'v, NoQuality>>
+        + for<'v> DeriveKey<SeqRecordView<'v, NoQuality>, StoredKey = Bytes8Key>
+        + for<'v> EstimateKeyMemory<SeqRecordView<'v, NoQuality>>,
+{
+    let codec = DryIceCodec::new().fasta();
+    let mut sorter = Builder::new()
+        .arena(arena)
+        .sort_by(order)
+        .codec(codec)
+        .measured_budget(1)
+        .build();
+    for sequence in [b"mKw".as_slice(), b"x"] {
+        let input = SeqRecordView::from_sequence(b"protein", sequence);
+        sorter.push(&input)?;
+    }
+    let output = sorter.finish()?;
+    let records = output.collect::<Result<_, _>>()?;
+    Ok(records)
+}
+
+#[test]
+fn checked_arena_extension_needs_no_owned_comparison_or_key() {
+    let mut arena = SeqRecordArena::new();
+    let records = sort_checked_lengths(BorrowedLength, &mut arena).expect("sort checked records");
+    let sequences: Vec<_> = records.iter().map(SeqRecord::sequence).collect();
+    assert_eq!(sequences, [b"x".as_slice(), b"mKw"]);
+}
+
+type DecodedFastq =
+    DecodedRecord<BufReader<File>, RawAsciiCodec, RawQualityCodec, RawNameCodec, Bytes8Key>;
+
+fn sort_checked_reads<O>(
+    order: O,
+    arena: &mut SeqRecordArena,
+) -> Result<SeqRecord<HasQuality>, Box<dyn std::error::Error>>
+where
+    O: CompatibleWith<FastqCodec<HasQuality>>
+        + Compare<DecodedFastq>
+        + for<'v> Compare<SeqRecordView<'v, HasQuality>>
+        + for<'v> DeriveKey<SeqRecordView<'v, HasQuality>, StoredKey = Bytes8Key>
+        + for<'v> EstimateKeyMemory<SeqRecordView<'v, HasQuality>>,
+{
+    let codec = DryIceCodec::new().checked_fastq();
+    let mut sorter = Builder::new()
+        .sort_by(order)
+        .arena(arena)
+        .codec(codec)
+        .build();
+    let empty = SeqRecordView::new(b"empty", b"", b"");
+    if sorter.push(&empty).is_ok() {
+        return Err("accepted empty read".into());
+    }
+    sorter.push(&SeqRecordView::new(b"long", b"Ac", b"!!"))?;
+    sorter.push(&SeqRecordView::new(b"short", b"T", b"I"))?;
+    let mut output = sorter.finish()?;
+    let first = output.next().ok_or("missing first")??;
+    Ok(first)
+}
+
+#[test]
+fn checked_fastq_accepts_the_family_grant() {
+    let mut arena = SeqRecordArena::default();
+    let first = sort_checked_reads(BorrowedLength, &mut arena).expect("sort");
+    assert_eq!(first.quality(), b"I");
+    let last = sort_checked_reads(Reverse(BorrowedLength), &mut arena).expect("reverse");
+    assert_eq!(last.quality(), b"!!");
 }
 
 #[test]
@@ -234,13 +323,10 @@ mod facade {
         key::{DeriveKey, KeyedOrder},
     };
     use spillover_bio::codec::PairCodec;
-    use spillover_bio::experimental::{
-        Builder, CompatibleWith, in_memory::Builder as InMemoryBuilder,
-    };
     use spillover_bio::{
-        DryIceCodec, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts,
+        Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts,
         sort::{
-            ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, LENGTH_ORDER, NAME_ORDER,
+            CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, LENGTH_ORDER, NAME_ORDER,
             ORPHAN_PAIR_NAME_ORDER, Reverse,
         },
     };
@@ -341,8 +427,6 @@ mod facade {
 
     impl<R: Read, S: SequenceCodec, Q: QualityCodec, N: NameCodec, K>
         Compare<DecodedRecord<R, S, Q, N, K>> for BorrowedLength
-    where
-        DecodedRecord<R, S, Q, N, K>: spillover_bio::SeqRecordParts,
     {
         fn compare(
             &self,
@@ -543,7 +627,7 @@ mod facade {
         let long = Builder::new().sort_by_long_read();
         contains(&long, "RadixThenRefine<128>");
         let _ = long.build();
-        let exact = Builder::new().sort_by_sequence_exact();
+        let exact = Builder::new().sort_by_exact_sequence();
         sequential(&exact);
         let _ = exact.build();
         let _ = Builder::new().sort_by_name().build();
@@ -553,7 +637,7 @@ mod facade {
         let _ = pairs.build();
         let exact_override = Builder::new()
             .chunk_sort(spillover_bio::radix::RadixThenRefine::<38>)
-            .sort_by_sequence_exact();
+            .sort_by_exact_sequence();
         sequential(&exact_override);
         let pair_override = Builder::new()
             .chunk_sort(spillover_bio::radix::RadixThenRefine::<38>)
@@ -630,7 +714,7 @@ mod facade {
         let out: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(out.len(), 1);
         let _ = Builder::new()
-            .sort_by_sequence_exact()
+            .sort_by_unkeyed(spillover_bio::sort::UnkeyedSequenceOrder.then_by_quality())
             .dedup_by_sequence_and_quality()
             .build();
     }
@@ -712,4 +796,80 @@ mod facade {
         let result: Vec<_> = borrowed.finish().collect::<Result<_, _>>().unwrap();
         assert_eq!(result[0].sequence(), b"AC");
     }
+}
+
+#[derive(Clone, Copy)]
+struct SingleLength;
+
+impl<T> CompatibleWith<FastqCodec<T>> for SingleLength {}
+
+impl<R: SeqRecordParts> Compare<R> for SingleLength {
+    fn compare(&self, left: &R, right: &R) -> Ordering {
+        LENGTH_ORDER.compare(left, right)
+    }
+}
+
+impl KeyedOrder for SingleLength {
+    type StoredKey = Bytes8Key;
+
+    fn compare_keys(&self, left: &Bytes8Key, right: &Bytes8Key) -> Ordering {
+        left.cmp(right)
+    }
+}
+
+impl<R: SeqRecordParts> DeriveKey<R> for SingleLength {
+    fn derive_key(&self, input: &R) -> Bytes8Key {
+        LENGTH_ORDER.derive_key(input)
+    }
+}
+
+impl<R: SeqRecordParts> EstimateKeyMemory<R> for SingleLength {
+    fn estimate_key_memory(&self, _: &R) -> KeyMemory {
+        KeyMemory::NONE
+    }
+}
+
+#[test]
+fn one_grant_for_owned_limits_order_directions_and_measured_arena() {
+    let codec = DryIceCodec::new().checked_fastq();
+    let long = SeqRecord::new("long", "AC", "II");
+    let short = SeqRecord::new("short", "T", "!");
+    let mut ordinary = Builder::new().sort_by(SingleLength).build();
+    ordinary.push(long.clone()).expect("ordinary input");
+    let first: SeqRecord = ordinary
+        .finish()
+        .expect("merge")
+        .next()
+        .expect("first")
+        .expect("decode");
+    assert_eq!(first, long);
+    let long = long.try_into_fastq().expect("long");
+    let short = short.try_into_fastq().expect("short");
+
+    macro_rules! verify {
+        ($builder:expr, $expected:expr) => {{
+            let mut sorter = $builder.build();
+            sorter.push(long.clone()).expect("long");
+            sorter.push(short.clone()).expect("short");
+            let mut records = sorter.finish().expect("finish sort");
+            let result: SeqRecord<HasQuality> = records.next().expect("first").expect("decode");
+            assert_eq!(result, $expected);
+            assert!(matches!(records.next(), Some(Ok(_))));
+            assert!(records.next().is_none());
+        }};
+    }
+    let keyed = Builder::new().sort_by(SingleLength).codec(codec);
+    verify!(keyed.measured_budget(1), short);
+    let reversed = Builder::new().codec(codec).sort_by(Reverse(SingleLength));
+    verify!(reversed.max_buffer_items(1), long);
+    let unkeyed = Builder::new().codec(codec).sort_by_unkeyed(SingleLength);
+    verify!(unkeyed.max_buffer_items(1), short);
+    let reversed = Builder::new()
+        .sort_by_unkeyed(Reverse(SingleLength))
+        .codec(codec);
+    verify!(reversed.measured_budget(1), long);
+
+    let mut arena = SeqRecordArena::new();
+    let row = sort_checked_reads(Reverse(SingleLength), &mut arena).expect("checked window");
+    assert_eq!(row.name(), b"long");
 }
