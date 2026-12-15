@@ -1,4 +1,4 @@
-use std::{fs::File, io::BufReader};
+use std::{borrow::BorrowMut, fs::File, io::BufReader};
 
 use get_size2::GetSize;
 
@@ -13,10 +13,10 @@ use crate::{
 };
 
 use super::{
-    ArenaBuffer, BorrowedKeyed, BorrowedUnkeyed, Buffer, ByteAccounting, ChunkBuffer,
-    EstimateBufferMemory, FlushStrategy, ItemSize, KeyedRecord, MaybeItemSize, MeasuredArena,
-    MeasuredUnkeyed, OrderedAccumulator, OrdinaryRecord, OwnedBuffer, RunAccumulator, Session,
-    Sorter, SorterConfig, UnkeyedAccumulator,
+    Buffer, ByteAccounting, ChunkBuffer, EstimateBufferMemory, FlushStrategy, ItemSize,
+    KeyedRecord, MaybeItemSize, MeasuredKeyed, MeasuredUnkeyed, OrderedAccumulator, OrdinaryRecord,
+    OwnedBuffer, RunAccumulator, Session, Sorter, SorterConfig, StorageOwner, UnkeyedAccumulator,
+    WindowBuffer, WindowKeyed, WindowUnkeyed,
 };
 
 /// Marker: no sort key provided yet.
@@ -581,7 +581,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
     pub fn build_in<'arena, B>(
         self,
         storage: &'arena mut B,
-    ) -> BorrowedUnkeyed<'arena, B, O, Cod, D, CS>
+    ) -> WindowUnkeyed<B, &'arena mut B, O, Cod, D, CS>
     where
         B: Buffer,
         for<'items> &'items mut B: ChunkBuffer,
@@ -591,8 +591,23 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
         O: Compare<OrdinaryRecord<Cod>> + for<'items> Compare<<&'items mut B as ChunkBuffer>::Item>,
         for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>,
     {
-        ChunkBuffer::clear(&mut *storage);
-        let holder = ArenaBuffer { storage };
+        let holder = WindowBuffer::borrowed(storage);
+        self.build_with(holder)
+    }
+
+    /// Build an unkeyed item-limited sorter and clear the supplied storage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_with<B, H: BorrowMut<B>>(
+        self,
+        mut holder: WindowBuffer<B, H>,
+    ) -> WindowUnkeyed<B, H, O, Cod, D, CS>
+    where
+        B: Buffer,
+        for<'items> &'items mut B: ChunkBuffer,
+        Cod: Codec,
+    {
+        ChunkBuffer::clear(holder.storage_mut());
         let accumulator = UnkeyedAccumulator {
             order: self.sort_key.0,
             codec: self.codec.0,
@@ -641,7 +656,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
     pub fn build_measured_in<'arena, B>(
         self,
         storage: &'arena mut B,
-    ) -> MeasuredUnkeyed<'arena, B, O, Cod, D, CS>
+    ) -> MeasuredUnkeyed<B, &'arena mut B, O, Cod, D, CS>
     where
         B: Buffer + EstimateBufferMemory,
         for<'items> &'items mut B: ChunkBuffer,
@@ -652,8 +667,23 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
         for<'items> CS: ChunkSorter<<&'items mut B as ChunkBuffer>::Item, O>
             + EstimateSortMemory<<&'items mut B as ChunkBuffer>::Item>,
     {
-        ChunkBuffer::clear(&mut *storage);
-        let holder = ArenaBuffer { storage };
+        let holder = WindowBuffer::borrowed(storage);
+        self.build_measured_with(holder)
+    }
+
+    /// Build a measured unkeyed sorter and clear the supplied storage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_measured_with<B, H: BorrowMut<B>>(
+        self,
+        mut holder: WindowBuffer<B, H>,
+    ) -> MeasuredUnkeyed<B, H, O, Cod, D, CS>
+    where
+        B: Buffer + EstimateBufferMemory,
+        for<'items> &'items mut B: ChunkBuffer,
+        Cod: Codec,
+    {
+        ChunkBuffer::clear(holder.storage_mut());
         let accumulator = UnkeyedAccumulator {
             order: self.sort_key.0,
             codec: self.codec.0,
@@ -740,7 +770,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
     pub fn build_keyed_in<'arena, B>(
         self,
         storage: &'arena mut B,
-    ) -> BorrowedKeyed<'arena, B, O, Cod, D, CS>
+    ) -> WindowKeyed<B, &'arena mut B, O, Cod, D, CS>
     where
         B: Buffer,
         for<'items> &'items mut B: ChunkBuffer,
@@ -755,8 +785,23 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ItemLimit, (), D, C
                 KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
             >,
     {
-        ChunkBuffer::clear(&mut *storage);
-        let holder = ArenaBuffer { storage };
+        let holder = WindowBuffer::borrowed(storage);
+        self.build_keyed_with(holder)
+    }
+
+    /// Build a keyed item-limited sorter and clear the supplied storage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_keyed_with<B, H: BorrowMut<B>>(
+        self,
+        mut holder: WindowBuffer<B, H>,
+    ) -> WindowKeyed<B, H, O, Cod, D, CS>
+    where
+        B: Buffer,
+        for<'items> &'items mut B: ChunkBuffer,
+        Cod: KeyedCodec,
+    {
+        ChunkBuffer::clear(holder.storage_mut());
         let accumulator = OrderedAccumulator {
             order: self.sort_key.0,
             codec: self.codec.0,
@@ -781,7 +826,7 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
     pub fn build_keyed_measured_in<'arena, B>(
         self,
         storage: &'arena mut B,
-    ) -> Sorter<(), O, Cod, (), D, CS, Keyed, MeasuredArena<'arena, B>>
+    ) -> MeasuredKeyed<B, &'arena mut B, O, Cod, D, CS>
     where
         B: Buffer + EstimateBufferMemory,
         for<'items> &'items mut B: ChunkBuffer,
@@ -797,8 +842,23 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasKeyedCodec<Cod>, ByteLimit, (), D, C
                 KeyedEntryCompare<'order, <&'items mut B as ChunkBuffer>::Item, O>,
             >,
     {
-        ChunkBuffer::clear(&mut *storage);
-        let holder = ArenaBuffer { storage };
+        let holder = WindowBuffer::borrowed(storage);
+        self.build_keyed_measured_with(holder)
+    }
+
+    /// Build a measured keyed sorter and clear the supplied storage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_keyed_measured_with<B, H: BorrowMut<B>>(
+        self,
+        mut holder: WindowBuffer<B, H>,
+    ) -> MeasuredKeyed<B, H, O, Cod, D, CS>
+    where
+        B: Buffer + EstimateBufferMemory,
+        for<'items> &'items mut B: ChunkBuffer,
+        Cod: KeyedCodec,
+    {
+        ChunkBuffer::clear(holder.storage_mut());
         let accumulator = OrderedAccumulator {
             order: self.sort_key.0,
             codec: self.codec.0,
