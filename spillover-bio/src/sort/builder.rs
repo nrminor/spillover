@@ -12,7 +12,8 @@ use crate::{
         OrphanPairQualityOrder, OrphanPairSequenceExactOrder, OrphanPairSequenceOrder,
         PAIR_NAME_ORDER, PAIR_SEQUENCE_EXACT_ORDER, PAIRED_END_ORDER, PairLengthsOrder,
         PairNameOrder, PairQualityOrder, PairSequenceExactOrder, PairSequenceOrder, RecordDedup,
-        SequenceOrder, ThenQuality, UnkeyedLengthOrder, UnkeyedNameOrder, UnkeyedSequenceOrder,
+        SequenceOrder, ThenName, ThenQuality, UnkeyedLengthOrder, UnkeyedNameOrder,
+        UnkeyedSequenceOrder,
     },
 };
 use dryice::{DryIceError, NameCodec, QualityCodec, RawAsciiCodec, SequenceCodec};
@@ -60,6 +61,7 @@ pub trait CompatibleWith<C> {}
 
 impl<O: CompatibleWith<C>, C> CompatibleWith<C> for Reverse<O> {}
 impl<O: CompatibleWith<C>, C> CompatibleWith<C> for ThenQuality<O> {}
+impl<O: CompatibleWith<C>, C> CompatibleWith<C> for ThenName<O> {}
 
 macro_rules! single_codec_choices {
     ($($order:ty),+ $(,)?) => {$(

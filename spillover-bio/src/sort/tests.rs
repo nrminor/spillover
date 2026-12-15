@@ -305,6 +305,13 @@ fn sequence_order_refines_stored_key_ties_with_quality() {
         Ordering::Greater,
         "same sequence, IIII > !!!! under the complete order"
     );
+
+    let c = make_record(b"r3", b"ACGT", b"IIII");
+    let complete = refined.then_by_name();
+    assert_eq!(refined.compare(&a, &c), Ordering::Equal);
+    assert_eq!(complete.compare(&a, &c), Ordering::Less);
+    assert_eq!(complete.compare(&a, &b), Ordering::Greater);
+    assert_eq!(complete.derive_key(&c), ka);
 }
 
 #[test]

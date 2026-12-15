@@ -1,6 +1,5 @@
 //! Orders for whole read pairs.
 
-use super::ThenQuality;
 use std::cmp::Ordering;
 
 use spillover::{
@@ -8,6 +7,7 @@ use spillover::{
     key::{DeriveKey, EstimateKeyMemory, KeyMemory, KeyedOrder},
 };
 
+use super::{ThenName, ThenQuality};
 use crate::{
     key::PackedSequenceKey,
     record::{QualityPart, ReadPair, SeqRecordParts},
@@ -99,6 +99,14 @@ impl<O: Compare<ReadPair<R>>, R: QualityPart> Compare<ReadPair<R>> for ThenQuali
         self.0
             .compare(left, right)
             .then_with(|| PAIR_QUALITY_ORDER.compare(left, right))
+    }
+}
+
+impl<O: Compare<ReadPair<R>>, R: SeqRecordParts> Compare<ReadPair<R>> for ThenName<O> {
+    fn compare(&self, left: &ReadPair<R>, right: &ReadPair<R>) -> Ordering {
+        self.0
+            .compare(left, right)
+            .then_with(|| PAIR_NAME_ORDER.compare(left, right))
     }
 }
 
@@ -196,6 +204,16 @@ impl<O: Compare<ReadPair<R, Option<R>>>, R: QualityPart> Compare<ReadPair<R, Opt
         self.0
             .compare(left, right)
             .then_with(|| ORPHAN_PAIR_QUALITY_ORDER.compare(left, right))
+    }
+}
+
+impl<O: Compare<ReadPair<R, Option<R>>>, R: SeqRecordParts> Compare<ReadPair<R, Option<R>>>
+    for ThenName<O>
+{
+    fn compare(&self, left: &ReadPair<R, Option<R>>, right: &ReadPair<R, Option<R>>) -> Ordering {
+        self.0
+            .compare(left, right)
+            .then_with(|| ORPHAN_PAIR_NAME_ORDER.compare(left, right))
     }
 }
 

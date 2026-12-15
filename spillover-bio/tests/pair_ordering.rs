@@ -71,6 +71,9 @@ fn tolerant_exact_order_uses_field_major_priority() {
         assert_eq!(order.compare(&right, &left), sequence.reverse());
         assert_eq!(refined.compare(&left, &right), quality);
         assert_eq!(refined.compare(&right, &left), quality.reverse());
+        let complete = refined.then_by_name();
+        assert_eq!(complete.compare(&left, &right), Ordering::Less);
+        assert_eq!(complete.compare(&right, &left), Ordering::Greater);
     }
 
     let first_late = SeqRecordView::new(b"z", b"A", b"z");
@@ -342,6 +345,9 @@ fn exact_order_compares_every_field_in_selected_priority() {
         );
         assert_eq!(refined.compare(&left, &right), quality);
         assert_eq!(refined.compare(&right, &left), quality.reverse());
+        let complete = refined.then_by_name();
+        assert_eq!(complete.compare(&left, &right), Ordering::Less);
+        assert_eq!(complete.compare(&right, &left), Ordering::Greater);
     }
     assert_eq!(
         PAIR_SEQUENCE_EXACT_ORDER.compare(&left, &left),

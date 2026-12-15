@@ -13,7 +13,7 @@ use std::{
 };
 
 use spillover::{
-    FanIn, SortedItemsError,
+    AdjacentDedup, FanIn, SortedItemsError,
     compare::Compare,
     merge::{MergeConfig, MergeError},
     sorter::PushError,
@@ -765,6 +765,59 @@ fn explicit_orphan_quality_survives_spill() -> TestResult {
     }
     if scores != b"!!#II" {
         return Err("incorrect orphan quality order".into());
+    }
+    Ok(())
+}
+
+fn same_sequences(left: &Unit, right: &Unit) -> bool {
+    ORPHAN_PAIR_SEQUENCE_EXACT_ORDER.eq(left, right)
+}
+
+#[test]
+fn name_ties_choose_the_same_representatives_across_merge_plans() -> TestResult {
+    let singleton = make_unit("a", "A", b'!', None).ok_or("singleton")?;
+    let pair = make_unit("b", "A", b'!', Some(("c", "G", b'!'))).ok_or("pair")?;
+    let input = [
+        make_unit("b", "A", b'!', Some(("z", "G", b'!'))).ok_or("later R2 name")?,
+        make_unit("z", "A", b'!', None).ok_or("later singleton name")?,
+        make_unit("a", "A", b'!', Some(("a", "G", b'#'))).ok_or("later R2 quality")?,
+        make_unit("z", "A", b'!', Some(("a", "G", b'!'))).ok_or("later R1 name")?,
+        singleton.clone(),
+        pair.clone(),
+    ];
+    let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
+    let mut memory = MemoryBuilder::new().sort_by(order).build();
+    for unit in &input {
+        memory.push(unit.clone())?;
+    }
+    let expected = memory.finish().collect::<Result<Vec<_>, _>>()?;
+
+    for (limit, fan_in) in [(1, 2), (2, 3), (input.len() + 1, 8)] {
+        let mut config = MergeConfig::default();
+        config.max_fan_in = FanIn::new(fan_in).ok_or("fan in")?;
+        let codec = DryIceCodec::new().orphan_pairs();
+        let builder = || {
+            Builder::new()
+                .sort_by(order)
+                .codec(codec)
+                .merge_config(config.clone())
+                .max_buffer_items(limit)
+        };
+        let mut all = builder().build();
+        let dedup = AdjacentDedup::new(same_sequences);
+        let mut unique = builder().dedup(dedup).build();
+        for unit in &input {
+            all.push(unit.clone())?;
+            unique.push(unit.clone())?;
+        }
+        let sorted = all.finish()?.collect::<Result<Vec<_>, _>>()?;
+        let kept = unique.finish()?.collect::<Result<Vec<_>, _>>()?;
+        if sorted != expected {
+            return Err(format!("spill order changed at limit {limit}, fan-in {fan_in}").into());
+        }
+        if kept != [singleton.clone(), pair.clone()] {
+            return Err(format!("wrong representatives: {kept:?}").into());
+        }
     }
     Ok(())
 }

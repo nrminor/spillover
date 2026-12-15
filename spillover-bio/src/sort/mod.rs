@@ -146,25 +146,60 @@ where
     }
 }
 
-impl<O: KeyedOrder> KeyedOrder for ThenQuality<O> {
-    type StoredKey = O::StoredKey;
+/// Refine a quality-aware order by full name bytes.
+///
+/// Construct via [`ThenQuality::then_by_name`]. This leaves the stored key
+/// unchanged, so name comparisons only run after all earlier fields tie.
+#[derive(Debug, Clone, Copy)]
+pub struct ThenName<O>(O);
 
-    fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
-        self.0.compare_keys(left, right)
+impl<O> ThenQuality<O> {
+    /// Break remaining ties by name, comparing R1 before R2 for pairs.
+    ///
+    /// To keep the same first representative across spill and merge plans,
+    /// use a codec that preserves every compared field, including full names.
+    /// The default codec does. Omitting names or transforming compared bytes
+    /// can change the order when a run is decoded.
+    #[must_use]
+    pub const fn then_by_name(self) -> ThenName<Self> {
+        ThenName(self)
     }
 }
 
-impl<R: ?Sized, O: DeriveKey<R>> DeriveKey<R> for ThenQuality<O> {
-    fn derive_key(&self, item: &R) -> Self::StoredKey {
-        self.0.derive_key(item)
+impl<O: Compare<R>, R: SeqRecordParts + ?Sized> Compare<R> for ThenName<O> {
+    fn compare(&self, left: &R, right: &R) -> Ordering {
+        self.0
+            .compare(left, right)
+            .then_with(|| left.name().cmp(right.name()))
     }
 }
 
-impl<R: ?Sized, O: EstimateKeyMemory<R>> EstimateKeyMemory<R> for ThenQuality<O> {
-    fn estimate_key_memory(&self, item: &R) -> KeyMemory {
-        self.0.estimate_key_memory(item)
-    }
+macro_rules! forward_primary_key {
+    ($order:ident) => {
+        impl<O: KeyedOrder> KeyedOrder for $order<O> {
+            type StoredKey = O::StoredKey;
+
+            fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
+                self.0.compare_keys(left, right)
+            }
+        }
+
+        impl<R: ?Sized, O: DeriveKey<R>> DeriveKey<R> for $order<O> {
+            fn derive_key(&self, item: &R) -> Self::StoredKey {
+                self.0.derive_key(item)
+            }
+        }
+
+        impl<R: ?Sized, O: EstimateKeyMemory<R>> EstimateKeyMemory<R> for $order<O> {
+            fn estimate_key_memory(&self, item: &R) -> KeyMemory {
+                self.0.estimate_key_memory(item)
+            }
+        }
+    };
 }
+
+forward_primary_key!(ThenQuality);
+forward_primary_key!(ThenName);
 
 /// Sort by record name, using a 16-byte name prefix as the
 /// record key.
@@ -278,7 +313,8 @@ impl<R: SeqRecordParts + ?Sized> spillover::key::EstimateKeyMemory<R> for Length
 // Radix partitioning requires an ascending packed prefix of the same width.
 trait AscendingPacked<const N: usize> {}
 impl<const N: usize> AscendingPacked<N> for SequenceOrder<N> {}
-impl<const N: usize> AscendingPacked<N> for ThenQuality<SequenceOrder<N>> {}
+impl<const N: usize, O: AscendingPacked<N>> AscendingPacked<N> for ThenQuality<O> {}
+impl<const N: usize, O: AscendingPacked<N>> AscendingPacked<N> for ThenName<O> {}
 
 impl<const N: usize, R: SeqRecordParts, O> ChunkSorter<R, O> for RadixThenRefine<N>
 where

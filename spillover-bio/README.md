@@ -146,6 +146,14 @@ order or `sort_by_pair_name()` for both names. Neither sequence order uses
 names or qualities to break ties. To compare both qualities explicitly,
 use `ILLUMINA_PAIR_ORDER.then_by_quality()` with `DryIceCodec::new().pairs()`.
 
+To keep Bio 1.1’s orphan-pair ordering, use
+`ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name()`. After the
+packed R1 prefix, this compares both sequences, then both qualities, then
+both full names. The final comparison matters when deduplication keeps
+the first pair in each sequence group. Use the default lossless codec for
+this ordering: changing or dropping compared bytes can change which pair
+survives a merge.
+
 ## Optional compression
 
 Temporary runs are uncompressed by default. Enable the `compression` feature
