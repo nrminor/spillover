@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   changelog:
-    name: Publish GitHub release for ${{ github.ref_name }}
+    name: Draft GitHub release for ${{ github.ref_name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -29,9 +29,15 @@ jobs:
       - name: Check the crate version and generate release notes
         run: mise run --skip-tools changelog "$GITHUB_REF_NAME" > CHANGES.md
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: CHANGES.md
+      - name: Create a draft without replacing edited notes
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The releases list includes unpublished drafts for a writer.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Leaving existing release for $GITHUB_REF_NAME unchanged."
+            exit 0
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --notes-file CHANGES.md
