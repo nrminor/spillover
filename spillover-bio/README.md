@@ -20,16 +20,23 @@ reads the input files and decides how to write the sorted records.
 ## Sorting reads
 
 ```rust
-use spillover_bio::{Builder, SeqRecord};
+use spillover_bio::{Builder, SeqRecordView};
 
 let mut sorter = Builder::new().sort_by_illumina().build();
-sorter.push(SeqRecord::new("read-1", "TT", "II"))?;
-sorter.push(SeqRecord::new("read-2", "AC", "!!"))?;
+let first = SeqRecordView::new(b"read-1", b"TT", b"II");
+let second = SeqRecordView::new(b"read-2", b"AC", b"!!");
+sorter.push(&first)?;
+sorter.push(&second)?;
 
 let mut sorted = sorter.finish()?;
 let first = sorted.next().ok_or("missing read")??;
 assert_eq!(first.name(), b"read-2");
 ```
+
+`push` copies the fields into reusable storage before returning, so a parser
+can immediately refill its input buffer. No intermediate `SeqRecord` is
+needed. If you already have one, pass `&record` instead of moving it as in
+Bio 1. Use `.arena(&mut arena)` to reuse storage across sorters.
 
 The external sorter defaults to a 1 GiB spill budget. This controls when
 the sorter writes temporary runs, not total process memory. You can also
@@ -63,14 +70,12 @@ including case, ambiguity codes, and protein sequences. It never invents
 quality scores.
 
 ```rust
-use spillover_bio::{Builder, DryIceCodec, SeqRecordArena, SeqRecordView};
+use spillover_bio::{Builder, DryIceCodec, SeqRecordView};
 
-let mut arena = SeqRecordArena::new();
 let codec = DryIceCodec::new().fasta();
 let mut sorter = Builder::new()
     .codec(codec)
     .sort_by_exact_sequence()
-    .arena(&mut arena)
     .build();
 
 let row = SeqRecordView::from_sequence(b"protein description", b"mKw*");
@@ -81,13 +86,12 @@ assert_eq!(first.name(), b"protein description");
 assert_eq!(first.sequence(), b"mKw*");
 ```
 
-`SeqRecordArena` copies input from borrowed views and reuses its allocations
-across spills. This works well with parsers that reuse their input buffers.
-
 Use `.fasta()` for sequences without qualities or `.checked_fastq()` for
 reads with qualities. Both reject empty sequences by default. FASTQ
 sequences and qualities must have matching lengths. `DryIceCodec::new()`
 uses unchecked FASTQ input, which also permits matching empty fields.
+If a record already carries the matching validation state, use
+`sorter.push_checked(record.as_view())` to reuse it without validating again.
 
 For an in-memory batch, select `.arena(&mut arena).fasta()` or
 `.arena(&mut arena).checked_fastq()` on `InMemoryBuilder` instead.
@@ -97,13 +101,13 @@ For an in-memory batch, select `.arena(&mut arena).fasta()` or
 Whole read pairs use the same builder and sorting lifecycle:
 
 ```rust
-use spillover_bio::{Builder, ReadPair, SeqRecord};
+use spillover_bio::{Builder, ReadPair, SeqRecordView};
 
 let mut sorter = Builder::new().sort_by_illumina_pairs().build();
-let r1 = SeqRecord::new(b"read/1", b"AC", b"!!");
-let r2 = SeqRecord::new(b"read/2", b"GT", b"##");
+let r1 = SeqRecordView::new(b"read/1", b"AC", b"!!");
+let r2 = SeqRecordView::new(b"read/2", b"GT", b"##");
 let pair = ReadPair::from_mates(r1, r2);
-sorter.push(pair)?;
+sorter.push(&pair)?;
 let output = sorter.finish()?;
 for result in output {
     let (r1, r2) = result?.into_mates();
@@ -119,15 +123,15 @@ if you need to check that the names match.
 Select an optional-pair order to sort complete pairs and single reads together:
 
 ```rust
-use spillover_bio::{Builder, DryIceCodec, ReadPair, SeqRecord, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
+use spillover_bio::{Builder, DryIceCodec, ReadPair, SeqRecordView, sort::ILLUMINA_ORPHAN_PAIR_ORDER};
 
 let order = ILLUMINA_ORPHAN_PAIR_ORDER;
 let codec = DryIceCodec::new().orphan_pairs();
 let mut sorter = Builder::new().sort_by(order).codec(codec).build();
-let first = SeqRecord::new("read/1", "AC", "!!");
+let first = SeqRecordView::new(b"read/1", b"AC", b"!!");
 let unit = ReadPair::from_optional_mates(Some(first), None);
 if let Some(unit) = unit {
-    sorter.push(unit)?;
+    sorter.push(&unit)?;
 }
 let output = sorter.finish()?;
 for result in output {
@@ -167,7 +171,9 @@ Implement `SeqRecordParts` for a record with a name and sequence, and
 `QualityPart` if it has quality scores. `AdmitRecord` lets you customize
 input validation. Custom orders use `spillover`'s comparison and key traits.
 For disk sorting, implement `CompatibleWith<C>` for each supported run
-codec. In-memory sorting needs no codec.
+codec. Orders compare views in the spill window and decoded records during
+merging. Implement comparison and key derivation generically over record
+parts to cover both. In-memory sorting needs no codec.
 
 ## Examples
 

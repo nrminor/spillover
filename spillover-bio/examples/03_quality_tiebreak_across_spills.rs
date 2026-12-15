@@ -1,25 +1,20 @@
 //! Demonstrate quality tie-breaking across spilled runs.
 
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
-
-fn rec(name: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(name.as_bytes(), b"ACGTACGT", qual.as_bytes())
-}
+use spillover_bio::{Builder, SeqRecord, SeqRecordView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sorter = Builder::new()
         .sort_by_illumina_and_quality()
-        .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();
 
     for record in [
-        rec("r1", "IIIIIIII"),
-        rec("r2", "!!!!!!!!"),
-        rec("r3", "########"),
-        rec("r4", "JJJJJJJJ"),
+        SeqRecordView::new(b"r1", b"ACGTACGT", b"IIIIIIII"),
+        SeqRecordView::new(b"r2", b"ACGTACGT", b"!!!!!!!!"),
+        SeqRecordView::new(b"r3", b"ACGTACGT", b"########"),
+        SeqRecordView::new(b"r4", b"ACGTACGT", b"JJJJJJJJ"),
     ] {
-        sorter.push(record)?;
+        sorter.push(&record)?;
     }
 
     let output: Vec<SeqRecord> = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;

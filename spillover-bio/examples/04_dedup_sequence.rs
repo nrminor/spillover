@@ -1,27 +1,22 @@
 //! Deduplicate sequencing records by sequence.
 
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
-
-fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(name.as_bytes(), seq.as_bytes(), qual.as_bytes())
-}
+use spillover_bio::{Builder, SeqRecord, SeqRecordView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .codec(DryIceCodec::new())
         .dedup_by_sequence()
         .max_buffer_items(3)
         .build();
 
     for record in [
-        rec("a1", "AAAAAAAA", "!!!!!!!!"),
-        rec("a2", "AAAAAAAA", "IIIIIIII"),
-        rec("c1", "CCCCCCCC", "########"),
-        rec("c2", "CCCCCCCC", "IIIIIIII"),
-        rec("t1", "TTTTTTTT", "!!!!!!!!"),
+        SeqRecordView::new(b"a1", b"AAAAAAAA", b"!!!!!!!!"),
+        SeqRecordView::new(b"a2", b"AAAAAAAA", b"IIIIIIII"),
+        SeqRecordView::new(b"c1", b"CCCCCCCC", b"########"),
+        SeqRecordView::new(b"c2", b"CCCCCCCC", b"IIIIIIII"),
+        SeqRecordView::new(b"t1", b"TTTTTTTT", b"!!!!!!!!"),
     ] {
-        sorter.push(record)?;
+        sorter.push(&record)?;
     }
 
     let deduped: Vec<SeqRecord> = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;

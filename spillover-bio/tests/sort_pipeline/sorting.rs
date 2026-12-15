@@ -18,7 +18,7 @@ impl<R: SeqRecordParts> Compare<R> for DownstreamNameOrder {
 impl CompatibleWith<DryIceCodec> for DownstreamNameOrder {}
 
 #[test]
-fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage() {
+fn downstream_non_copy_order_and_chunk_sorter_work_with_default_and_borrowed_arenas() {
     // Count-only builds must not require memory accounting from ComparisonSort,
     // even when replacing an explicitly configured measured limit.
     let order = DownstreamNameOrder {
@@ -32,7 +32,7 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
         .max_buffer_items(2)
         .build();
     for name in [b"b", b"a", b"c", b"d", b"e"] {
-        sorter.push(make_record(name, b"A", b"!")).expect("push");
+        sorter.push(&make_record(name, b"A", b"!")).expect("push");
     }
     let mut sink = VecSink::default();
     sorter
@@ -40,7 +40,7 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
         .expect("finish")
         .items()
         .try_for_each(|record| sink.write_record(record))
-        .expect("borrowed owned-buffer output");
+        .expect("borrowed output from the default arena");
     let names: Vec<&[u8]> = sink.records.iter().map(SeqRecord::name).collect();
     assert_eq!(names, [b"e", b"d", b"c", b"b", b"a"]);
 
@@ -66,7 +66,7 @@ fn downstream_non_copy_order_and_chunk_sorter_work_with_owned_and_arena_storage(
         .expect("finish")
         .items()
         .try_for_each(|record| sink.write_record(record))
-        .expect("borrowed arena-buffer output");
+        .expect("borrowed output from the caller-provided arena");
     assert!(arena.is_empty(), "finish must release arena records");
     let names: Vec<&[u8]> = sink.records.iter().map(SeqRecord::name).collect();
     assert_eq!(names, [b"a", b"b", b"c", b"d", b"e"]);
@@ -87,7 +87,7 @@ fn downstream_chunk_sorter_obeys_keyed_full_record_tiebreaks_across_spills() {
         make_record(b"a-high", b"A", b"#"),
         make_record(b"a-low", b"A", b"!"),
     ] {
-        sorter.push(record).expect("push");
+        sorter.push(&record).expect("push");
     }
     let records: Vec<SeqRecord> = sorter
         .finish()
@@ -120,7 +120,7 @@ fn unsorted_records_come_out_sorted_by_sequence() {
     ];
 
     for rec in records {
-        sorter.push(rec).expect("push should succeed");
+        sorter.push(&rec).expect("push should succeed");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -136,7 +136,7 @@ fn unsorted_records_come_out_sorted_by_sequence() {
 }
 
 #[test]
-fn owned_keyed_sorter_accepts_explicitly_owned_record_views() {
+fn default_keyed_sorter_accepts_borrowed_record_views() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
@@ -151,8 +151,7 @@ fn owned_keyed_sorter_accepts_explicitly_owned_record_views() {
 
     for rec in &records {
         let view = rec.as_view();
-        let owned_record = view.into();
-        sorter.push(owned_record).expect("push should succeed");
+        sorter.push(&view).expect("push should succeed");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -168,7 +167,7 @@ fn owned_keyed_sorter_accepts_explicitly_owned_record_views() {
 }
 
 #[test]
-fn owned_unkeyed_sorter_accepts_explicitly_owned_record_views() {
+fn default_unkeyed_sorter_accepts_borrowed_record_views() {
     let order = ILLUMINA_ORDER.unkeyed();
     let mut sorter = Builder::new()
         .codec(DryIceCodec::new())
@@ -184,8 +183,7 @@ fn owned_unkeyed_sorter_accepts_explicitly_owned_record_views() {
 
     for rec in &records {
         let view = rec.as_view();
-        let owned_record = view.into();
-        sorter.push(owned_record).expect("push should succeed");
+        sorter.push(&view).expect("push should succeed");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -214,7 +212,7 @@ fn sort_with_disk_spilling() {
         let seq: Vec<u8> = std::iter::repeat_n(bases[i % 4], 8).collect();
         let qual = vec![b'!'; 8];
         sorter
-            .push(make_record(format!("r{i}").as_bytes(), &seq, &qual))
+            .push(&make_record(format!("r{i}").as_bytes(), &seq, &qual))
             .expect("push should succeed");
     }
 
@@ -237,7 +235,7 @@ fn sort_with_disk_spilling() {
 }
 
 #[test]
-fn owned_keyed_spills_follow_complete_sequence_order() {
+fn default_keyed_arena_spills_follow_complete_sequence_order() {
     let order = ILLUMINA_ORDER;
     let mut sorter = Builder::new()
         .codec(DryIceCodec::new())
@@ -253,7 +251,7 @@ fn owned_keyed_spills_follow_complete_sequence_order() {
         SeqRecord::new(b"a", b"A", b"I"),
     ];
     for record in records {
-        sorter.push(record).expect("push should succeed");
+        sorter.push(&record).expect("push should succeed");
     }
 
     let output = sorter.finish().expect("finish should succeed");
@@ -268,7 +266,7 @@ fn owned_keyed_spills_follow_complete_sequence_order() {
 }
 
 #[test]
-fn owned_keyed_default_radix_spills_follow_complete_sequence_order_below_fallback() {
+fn default_arena_radix_spills_follow_complete_sequence_order_below_fallback() {
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
@@ -281,7 +279,7 @@ fn owned_keyed_default_radix_spills_follow_complete_sequence_order_below_fallbac
         SeqRecord::new(b"a", b"A", b"I"),
     ];
     for record in records {
-        sorter.push(record).expect("push should succeed");
+        sorter.push(&record).expect("push should succeed");
     }
 
     let mut output = sorter.finish().expect("finish should succeed");
@@ -304,13 +302,13 @@ fn quality_tiebreaker_orders_identical_sequences() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
+        .push(&make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"ACGTACGT", b"########"))
+        .push(&make_record(b"r3", b"ACGTACGT", b"########"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -339,16 +337,16 @@ fn keyed_merge_preserves_quality_tiebreak_across_run_boundaries() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"ACGTACGT", b"IIIIIIII"))
+        .push(&make_record(b"r1", b"ACGTACGT", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"ACGTACGT", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"ACGTACGT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"ACGTACGT", b"########"))
+        .push(&make_record(b"r3", b"ACGTACGT", b"########"))
         .expect("push");
     sorter
-        .push(make_record(b"r4", b"ACGTACGT", b"JJJJJJJJ"))
+        .push(&make_record(b"r4", b"ACGTACGT", b"JJJJJJJJ"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -382,7 +380,7 @@ fn sort_by_name_orders_lexicographically() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -417,7 +415,7 @@ fn reverse_sequence_order_produces_descending_output() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -462,7 +460,7 @@ fn sort_by_length_orders_shortest_first() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -488,19 +486,19 @@ fn dedup_removes_duplicate_sequences() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
+        .push(&make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
+        .push(&make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r4", b"TTTTTTTT", b"########"))
+        .push(&make_record(b"r4", b"TTTTTTTT", b"########"))
         .expect("push");
     sorter
-        .push(make_record(b"r5", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r5", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -557,7 +555,7 @@ fn large_dataset_matches_reference_sort() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -597,7 +595,7 @@ fn spilling_with_many_flushes_preserves_all_records() {
         let seq: Vec<u8> = (0..8).map(|j| bases[(i * 3 + j * 7) % 4]).collect();
         let qual = vec![b'!'; 8];
         sorter
-            .push(make_record(format!("r{i:02}").as_bytes(), &seq, &qual))
+            .push(&make_record(format!("r{i:02}").as_bytes(), &seq, &qual))
             .expect("push");
     }
 
@@ -654,7 +652,7 @@ fn compact_codecs_round_trip_correctly() {
     ];
 
     for rec in records {
-        sorter.push(rec).expect("push");
+        sorter.push(&rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -692,7 +690,7 @@ fn realistic_150bp_reads_sort_correctly() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -744,7 +742,7 @@ fn radix_sort_through_pipeline() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -781,7 +779,7 @@ fn sequences_with_ambiguous_bases_sort_correctly() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -816,7 +814,7 @@ fn single_record_round_trips() {
         .build();
 
     sorter
-        .push(make_record(b"only_record", b"ACGTACGT", b"IIIIIIII"))
+        .push(&make_record(b"only_record", b"ACGTACGT", b"IIIIIIII"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -841,7 +839,7 @@ fn all_identical_records_sort_and_preserve_count() {
 
     for i in 0..10 {
         sorter
-            .push(make_record(
+            .push(&make_record(
                 format!("r{i}").as_bytes(),
                 b"ACGTACGT",
                 b"!!!!!!!!",
@@ -885,7 +883,7 @@ fn dedup_with_spilling_removes_cross_chunk_duplicates() {
         b"TTTTTTTT",
     ] {
         sorter
-            .push(make_record(b"r", seq.as_slice(), &[b'!'; 8]))
+            .push(&make_record(b"r", seq.as_slice(), &[b'!'; 8]))
             .expect("push");
     }
 
@@ -919,19 +917,19 @@ fn unkeyed_sort_preserves_exact_sequence_and_quality_ordering() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"ACGTACGT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
+        .push(&make_record(b"r2", b"ACGTACGT", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"ACGTACGT", b"########"))
+        .push(&make_record(b"r3", b"ACGTACGT", b"########"))
         .expect("push");
     sorter
-        .push(make_record(b"r4", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r4", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r5", b"TTTTTTTT", b"!!!!!!!!"))
+        .push(&make_record(b"r5", b"TTTTTTTT", b"!!!!!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -960,8 +958,8 @@ fn exact_sequence_sort_uses_raw_sequence_order() {
         .max_buffer_items(100)
         .build();
 
-    sorter.push(make_record(b"n", b"N", b"!")).expect("push");
-    sorter.push(make_record(b"c", b"C", b"!")).expect("push");
+    sorter.push(&make_record(b"n", b"N", b"!")).expect("push");
+    sorter.push(&make_record(b"c", b"C", b"!")).expect("push");
 
     let results: Vec<SeqRecord> = sorter
         .finish()
@@ -991,7 +989,7 @@ fn exact_sequence_sort_matches_reference_across_runs() {
         .build();
 
     for rec in &input {
-        sorter.push(rec.clone()).expect("push");
+        sorter.push(rec).expect("push");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -1032,14 +1030,16 @@ fn unkeyed_sort_with_variable_length_sequences() {
         .max_buffer_items(3)
         .build();
 
-    sorter.push(make_record(b"r1", b"TA", b"!!")).expect("push");
-    sorter.push(make_record(b"r2", b"T", b"!")).expect("push");
     sorter
-        .push(make_record(b"r3", b"TAA", b"!!!"))
+        .push(&make_record(b"r1", b"TA", b"!!"))
         .expect("push");
-    sorter.push(make_record(b"r4", b"A", b"!")).expect("push");
+    sorter.push(&make_record(b"r2", b"T", b"!")).expect("push");
     sorter
-        .push(make_record(b"r5", b"AAAA", b"!!!!"))
+        .push(&make_record(b"r3", b"TAA", b"!!!"))
+        .expect("push");
+    sorter.push(&make_record(b"r4", b"A", b"!")).expect("push");
+    sorter
+        .push(&make_record(b"r5", b"AAAA", b"!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter

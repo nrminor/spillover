@@ -139,7 +139,7 @@ fn generic_order_works_in_memory_and_on_disk() {
         .max_buffer_items(1)
         .build();
     for record in reads.into_iter().rev() {
-        sorter.push(record).expect("stage record");
+        sorter.push_checked(record.as_view()).expect("stage record");
     }
     let mut output = sorter.finish().expect("finish");
     for name in [b"a", b"z"] {
@@ -491,7 +491,9 @@ fn owned_checked_records_retain_their_state_between_sorts() {
     for (name, seq, quality) in [("a", "Ac", "!!"), ("b", "x", "I")] {
         let raw = SeqRecord::new(name, seq, quality);
         let admitted = raw.try_into_fastq().expect("valid owned input");
-        by_length.push(admitted).expect("stage checked input");
+        by_length
+            .push_checked(admitted.as_view())
+            .expect("stage checked input");
     }
     let mut by_name = Builder::new()
         .codec(codec)
@@ -503,7 +505,9 @@ fn owned_checked_records_retain_their_state_between_sorts() {
     for item in by_length.finish().expect("length order") {
         let record: SeqRecord<HasQuality> = item.expect("checked output");
         lengths.push(record.sequence().len());
-        by_name.push(record).expect("reuse owned record");
+        by_name
+            .push_checked(record.as_view())
+            .expect("reuse owned record");
     }
     assert_eq!(lengths, [1, 2]);
 
@@ -606,7 +610,7 @@ macro_rules! check_mode {
             .expect("borrowed");
         assert_eq!(names, $expected);
 
-        let mut owned = Builder::new()
+        let mut default = Builder::new()
             .$order(NAME_ORDER)
             .codec(codec)
             .$limit(1)
@@ -614,9 +618,9 @@ macro_rules! check_mode {
             .build();
         for raw in rows {
             let row = raw.$convert().expect("admit");
-            owned.push(row).expect("owned");
+            default.push_checked(row.as_view()).expect("stage checked");
         }
-        let mut output = owned.finish().expect("merge");
+        let mut output = default.finish().expect("merge");
         let first = output.next().expect("first").expect("decode");
         assert_eq!(first.name(), b"a");
         let mut names = Vec::new();
@@ -770,8 +774,8 @@ fn packed_and_exact_fasta_are_distinct_and_group_complete_sequences() {
         let row = SeqRecord::new(b"name", seq, b"")
             .try_into_fasta()
             .expect("valid");
-        memory.push(row.clone());
-        exact.push(row).expect("admit");
+        exact.push_checked(row.as_view()).expect("admit");
+        memory.push(row);
     }
     InMemoryBuilder::new()
         .sort_by_illumina()
@@ -883,9 +887,8 @@ fn fasta_encodings_survive_intermediate_merges_without_quality() {
                 let view = SeqRecordView::from_sequence(b"read desc", &sequence);
                 keyed.push(&view).expect("admit");
 
-                let row = SeqRecord::new(b"read desc", &sequence, b"");
-                let checked = row.try_into_fasta().expect("valid");
-                ordinary.push(checked).expect("push");
+                let checked = view.try_into_fasta().expect("valid");
+                ordinary.push_checked(checked).expect("push");
             }
 
             let mut output = ordinary.finish().expect("unkeyed merge");
@@ -1015,11 +1018,9 @@ fn checked_memory_views_can_feed_spill_runs_before_reusing_the_source_arena() {
     let codec = DryIceCodec::new().fasta();
     #[cfg(feature = "zstd")]
     let codec = codec.compressed();
-    let mut destination = SeqRecordArena::new();
     let mut sorter = Builder::new()
         .codec(codec)
         .sort_by_exact_sequence()
-        .arena(&mut destination)
         .max_buffer_items(2)
         .build();
     for row in batch.finish() {

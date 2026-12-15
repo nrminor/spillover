@@ -1,9 +1,5 @@
 //! Exercise mixed singleton and pair sorting through Bio builders.
 
-use spillover_bio::sort::{
-    ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ORPHAN_PAIR_LENGTHS_ORDER,
-    ORPHAN_PAIR_NAME_ORDER, ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER,
-};
 use std::{
     cmp::Ordering,
     convert::Infallible,
@@ -22,7 +18,12 @@ use spillover_bio::{
     Builder, QualityPart,
     codec::{DryIceCodec, OrphanPairCodec},
     record::{ReadPair, SeqRecord, SeqRecordArena, SeqRecordParts, SeqRecordView},
-    sort::{CompatibleWith, Reverse, in_memory::Builder as MemoryBuilder},
+    sort::{
+        CompatibleWith, ILLUMINA_250_ORPHAN_PAIR_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER,
+        KeyedArenaSorter, ORPHAN_PAIR_LENGTHS_ORDER, ORPHAN_PAIR_NAME_ORDER,
+        ORPHAN_PAIR_QUALITY_ORDER, ORPHAN_PAIR_SEQUENCE_EXACT_ORDER, OrphanPairSequenceOrder,
+        Reverse, ThenName, ThenQuality, in_memory::Builder as MemoryBuilder,
+    },
 };
 
 #[test]
@@ -70,7 +71,9 @@ impl CompatibleWith<OrphanPairCodec<DryIceCodec>> for PrimaryName {}
 
 fn generic_extension<O>(order: O)
 where
-    O: CompatibleWith<OrphanPairCodec<DryIceCodec>> + Compare<Unit>,
+    O: CompatibleWith<OrphanPairCodec<DryIceCodec>>
+        + Compare<Unit>
+        + for<'view> Compare<ReadPair<SeqRecordView<'view>, Option<SeqRecordView<'view>>>>,
 {
     let _limited = Builder::new()
         .codec(DryIceCodec::new().orphan_pairs())
@@ -81,7 +84,9 @@ where
 
 fn generic_default_extension<O>(order: O)
 where
-    O: CompatibleWith<OrphanPairCodec<DryIceCodec>> + Compare<Unit>,
+    O: CompatibleWith<OrphanPairCodec<DryIceCodec>>
+        + Compare<Unit>
+        + for<'view> Compare<ReadPair<SeqRecordView<'view>, Option<SeqRecordView<'view>>>>,
 {
     let _sorter = Builder::new()
         .codec(DryIceCodec::new().orphan_pairs())
@@ -238,7 +243,7 @@ macro_rules! check_orphan_merge {
             .merge_config($config.clone())
             .build();
         for item in &$input {
-            sorter.push(item.clone())?;
+            sorter.push(item)?;
         }
         let output: Result<Vec<_>, _> = sorter.finish()?.collect();
         let output = output?;
@@ -395,7 +400,7 @@ fn memory_borrowed_slice_and_external_paths_preserve_mixed_units() -> TestResult
         .build();
     for item in &input {
         memory.push(item.clone())?;
-        external.push(item.clone())?;
+        external.push(item)?;
     }
     let memory_output: Result<Vec<_>, _> = memory.finish().collect();
     let memory_output = memory_output?;
@@ -479,9 +484,9 @@ fn cardinalities_owned_and_borrowed_outputs_match() -> TestResult {
             .build();
         for item in &input {
             memory.push(item.clone())?;
-            owned.push(item.clone())?;
-            borrowed.push(item.clone())?;
-            mixed.push(item.clone())?;
+            owned.push(item)?;
+            borrowed.push(item)?;
+            mixed.push(item)?;
         }
         let owned_output: Result<Vec<_>, _> = owned.finish()?.collect();
         let owned_output = owned_output?;
@@ -525,8 +530,8 @@ fn keyed_borrowed_and_mixed_traversal_preserve_units() -> TestResult {
         .max_buffer_items(1)
         .build();
     for unit in &input {
-        borrowed.push(unit.clone())?;
-        mixed.push(unit.clone())?;
+        borrowed.push(unit)?;
+        mixed.push(unit)?;
     }
     let mut borrowed_output = Vec::new();
     borrowed.finish()?.items().try_for_each(|unit| {
@@ -588,8 +593,8 @@ fn borrowed_sink_failure_during_second_mate_stops_callbacks() -> TestResult {
         .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
-    sorter.push(pair)?;
-    sorter.push(next)?;
+    sorter.push(&pair)?;
+    sorter.push(&next)?;
     let mut sink = FailingSink {
         bytes: Vec::new(),
         limit: 3,
@@ -617,7 +622,7 @@ fn keyed_and_memory_sink_failure_during_second_mate_stops_callbacks() -> TestRes
         .sort_by(ILLUMINA_ORPHAN_PAIR_ORDER)
         .build();
     for item in [pair, next] {
-        keyed.push(item.clone())?;
+        keyed.push(&item)?;
         memory.push(item)?;
     }
     let mut sink = FailingSink {
@@ -655,36 +660,34 @@ fn optional_payloads_obey_existing_measured_admission_policy() {
     let mut config = MergeConfig::default();
     config.temp_dir = Some(manifest);
     config.write_buffer_bytes = 0;
+    // Arena growth overlaps the old payload allocation and the enlarged one.
+    // The second push crosses 1 MiB only when both mate payloads are counted.
     macro_rules! check {
         ($builder:expr) => {{
-            for (first, second) in [(200 * 1024, 400 * 1024), (400 * 1024, 200 * 1024)] {
+            for (first, second) in [(150 * 1024, 250 * 1024), (250 * 1024, 150 * 1024)] {
                 let mut sorter = $builder
                     .sort_with_sequential()
                     .merge_config(config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                sorter
-                    .push(sized_unit(first, Some(second)).expect("unit"))
-                    .expect("first");
-                let result = sorter.push(sized_unit(first, Some(second)).expect("unit"));
+                let unit = sized_unit(first, Some(second)).expect("unit");
+                sorter.push(&unit).expect("first");
+                let result = sorter.push(&unit);
                 assert!(matches!(result, Err(PushError::Run(MergeError::Io(_)))));
             }
             for (first, second) in [
-                (1, Some(400 * 1024)),
-                (400 * 1024, Some(1)),
-                (400 * 1024, None),
+                (1, Some(250 * 1024)),
+                (250 * 1024, Some(1)),
+                (250 * 1024, None),
             ] {
                 let mut sorter = $builder
                     .sort_with_sequential()
                     .merge_config(config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                sorter
-                    .push(sized_unit(first, second).expect("unit"))
-                    .expect("first");
-                sorter
-                    .push(sized_unit(first, second).expect("unit"))
-                    .expect("second");
+                let unit = sized_unit(first, second).expect("unit");
+                sorter.push(&unit).expect("first");
+                sorter.push(&unit).expect("second");
             }
         }};
     }
@@ -717,9 +720,9 @@ fn oversized_optional_units_round_trip_under_measured_budget() -> TestResult {
                     .merge_config(config)
                     .measured_budget(1024 * 1024)
                     .build();
-                sorter.push(item.clone())?;
+                sorter.push(&item)?;
                 let output: Result<Vec<_>, _> = sorter.finish()?.collect();
-                assert_eq!(output?, vec![item.clone()]);
+                assert_eq!(output?.as_slice(), std::slice::from_ref(&item));
             }};
         }
         check!({
@@ -753,7 +756,7 @@ fn explicit_orphan_quality_survives_spill() -> TestResult {
     for q in [b"I", b"!", b"#", b"I", b"!"] {
         let first = SeqRecord::new(q, b"A", q);
         let unit = ReadPair::from_optional_mates(Some(first), None).ok_or("singleton")?;
-        sorter.push(unit)?;
+        sorter.push(&unit)?;
     }
     let mut scores = Vec::new();
     for item in sorter.finish()? {
@@ -807,8 +810,8 @@ fn name_ties_choose_the_same_representatives_across_merge_plans() -> TestResult 
         let dedup = AdjacentDedup::new(same_sequences);
         let mut unique = builder().dedup(dedup).build();
         for unit in &input {
-            all.push(unit.clone())?;
-            unique.push(unit.clone())?;
+            all.push(unit)?;
+            unique.push(unit)?;
         }
         let sorted = all.finish()?.collect::<Result<Vec<_>, _>>()?;
         let kept = unique.finish()?.collect::<Result<Vec<_>, _>>()?;
@@ -822,15 +825,21 @@ fn name_ties_choose_the_same_representatives_across_merge_plans() -> TestResult 
     Ok(())
 }
 
+type WorkerOrder = ThenName<ThenQuality<OrphanPairSequenceOrder<38>>>;
+type WorkerDedup = AdjacentDedup<fn(&Unit, &Unit) -> bool, Unit>;
+
+struct Worker {
+    sorter: KeyedArenaSorter<WorkerOrder, OrphanPairCodec<DryIceCodec>, WorkerDedup>,
+}
+
 #[test]
-fn owned_arena_moves_between_workers_without_borrowing_its_input() {
+fn default_arena_moves_between_workers_without_borrowing_its_input() {
     let order = ILLUMINA_ORPHAN_PAIR_ORDER.then_by_quality().then_by_name();
     let codec = DryIceCodec::new().orphan_pairs();
-    let dedup = AdjacentDedup::new(same_sequences);
+    let dedup: WorkerDedup = AdjacentDedup::new(same_sequences);
     let mut sorter = Builder::new()
         .sort_by(order)
         .codec(codec)
-        .owned_arena()
         .dedup(dedup)
         .measured_budget(1)
         .build();
@@ -843,7 +852,9 @@ fn owned_arena_moves_between_workers_without_borrowing_its_input() {
         sorter.push(&unit).expect("spill pair");
     }
 
-    let worker = std::thread::spawn(move || {
+    let worker = Worker { sorter };
+    let handle = std::thread::spawn(move || {
+        let Worker { mut sorter } = worker;
         let read = SeqRecordView::new(b"single", b"AC", b"!!");
         let unit = ReadPair::from_optional_mates(None, Some(read)).expect("singleton");
         sorter.push(&unit).expect("spill singleton");
@@ -859,7 +870,7 @@ fn owned_arena_moves_between_workers_without_borrowing_its_input() {
             .expect("visit representatives");
         names
     });
-    let names = worker.join().expect("worker completed");
+    let names = handle.join().expect("worker completed");
     assert_eq!(names, [b"single".as_slice(), b"/a"]);
 }
 

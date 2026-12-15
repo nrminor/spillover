@@ -11,13 +11,13 @@ fn sorted_record_stream_writes_to_custom_sink() {
         .build();
 
     sorter
-        .push(make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
+        .push(&make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"CCCCCCCC", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"CCCCCCCC", b"!!!!!!!!"))
         .expect("push");
 
     let mut sink = VecSink::default();
@@ -49,7 +49,7 @@ fn mixed_output_preserves_name_history() {
         make_record(b"b", b"CCCC", b"####"),
     ];
     for record in records {
-        sorter.push(record).expect("push should succeed");
+        sorter.push(&record).expect("push should succeed");
     }
 
     let mut stream = sorter.finish().expect("finish should succeed");
@@ -87,7 +87,7 @@ fn mixed_output_preserves_adjacent_sequence_history_without_global_dedup() {
         make_record(b"b", b"A", b"!"),
         make_record(b"a", b"A", b"!"),
     ] {
-        sorter.push(record).expect("push");
+        sorter.push(&record).expect("push");
     }
 
     let mut output = sorter.finish().expect("finish");
@@ -182,7 +182,7 @@ fn bio_default_output_uses_no_dedup_and_preserves_duplicates_across_traversals()
         make_record(b"c", b"C", b"!"),
     ];
     for record in &records {
-        sorter.push(record.clone()).expect("push");
+        sorter.push(record).expect("push");
     }
 
     let mut output: spillover::Sorted<Deduplicated<_, NoDedup>> = sorter.finish().expect("finish");
@@ -218,7 +218,7 @@ fn bio_builder_each_dedup_mode_across_spills() {
         };
         let mut sorter = builder.dedup(algorithm).build();
         for record in &records {
-            sorter.push(record.clone()).expect("push");
+            sorter.push(record).expect("push");
         }
         let output: Vec<_> = sorter
             .finish()
@@ -261,7 +261,7 @@ macro_rules! check_bio_dedup_output {
 }
 
 #[test]
-fn dedup_survives_owned_configuration_in_all_build_modes() {
+fn dedup_survives_default_arena_configuration_in_all_build_modes() {
     let codec = DryIceCodec::new();
     let sorter = Builder::new()
         .codec(codec)
@@ -269,7 +269,7 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
         .sort_by_illumina()
         .max_buffer_items(1)
         .build();
-    check_bio_dedup_output!(sorter, record => record.clone());
+    check_bio_dedup_output!(sorter, record => record);
 
     let sorter = Builder::new()
         .codec(codec)
@@ -278,7 +278,7 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
         .measured_budget(1)
         .sort_with_sequential()
         .build();
-    check_bio_dedup_output!(sorter, record => record.clone());
+    check_bio_dedup_output!(sorter, record => record);
 
     let codec = DryIceCodec::new();
     let sorter = Builder::new()
@@ -287,7 +287,7 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
         .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .max_buffer_items(1)
         .build();
-    check_bio_dedup_output!(sorter, record => record.clone());
+    check_bio_dedup_output!(sorter, record => record);
 
     let sorter = Builder::new()
         .codec(codec)
@@ -295,11 +295,11 @@ fn dedup_survives_owned_configuration_in_all_build_modes() {
         .sort_by_unkeyed(ILLUMINA_ORDER.then_by_quality().unkeyed())
         .measured_budget(1)
         .build();
-    check_bio_dedup_output!(sorter, record => record.clone());
+    check_bio_dedup_output!(sorter, record => record);
 }
 
 #[test]
-fn dedup_survives_arena_configuration_in_all_build_modes() {
+fn dedup_survives_borrowed_arena_configuration_in_all_build_modes() {
     let mut arena = SeqRecordArena::new();
     let codec = DryIceCodec::new();
     let sorter = Builder::new()
@@ -352,7 +352,7 @@ fn repeated_dedup_selection_uses_the_last_mode() {
         .max_buffer_items(1)
         .dedup_by_sequence_and_quality()
         .build();
-    check_bio_dedup_output!(sorter, record => record.clone());
+    check_bio_dedup_output!(sorter, record => record);
 }
 impl Iterator for BioEvents {
     type Item = Result<SeqRecord, &'static str>;
@@ -463,13 +463,13 @@ fn sorted_record_stream_applies_dedup_when_writing_to_sink() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"AAAAAAAA", b"IIIIIIII"))
+        .push(&make_record(b"r1", b"AAAAAAAA", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"CCCCCCCC", b"!!!!!!!!"))
+        .push(&make_record(b"r3", b"CCCCCCCC", b"!!!!!!!!"))
         .expect("push");
 
     let mut sink = VecSink::default();
@@ -494,7 +494,7 @@ fn sorted_record_stream_wraps_sink_errors() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
 
     let mut sink = FailingSink;
@@ -519,13 +519,13 @@ fn sorted_record_stream_writes_to_dryice_writer() {
         .build();
 
     sorter
-        .push(make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
+        .push(&make_record(b"r3", b"TTTTTTTT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"CCCCCCCC", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"CCCCCCCC", b"!!!!!!!!"))
         .expect("push");
 
     let mut output = Vec::new();

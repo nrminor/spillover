@@ -28,7 +28,7 @@ use spillover_bio::{
 };
 
 #[test]
-fn explicit_run_formats_infer_owned_input_without_push_or_output_context() {
+fn explicit_run_formats_infer_record_shape_without_push_or_output_context() {
     macro_rules! check {
         ($codec:expr, $ordinary:expr, $keyed:expr) => {{
             let codec = $codec;
@@ -94,7 +94,8 @@ fn build_keyed_extension<O>(order: O)
 where
     O: CompatibleWith<CompactPairs>
         + Compare<ReadPair<SeqRecord>>
-        + DeriveKey<ReadPair<SeqRecord>, StoredKey = Bytes8Key>,
+        + for<'view> Compare<ReadPair<SeqRecordView<'view>>>
+        + for<'view> DeriveKey<ReadPair<SeqRecordView<'view>>, StoredKey = Bytes8Key>,
 {
     let codec = DryIceCodec::new().two_bit_exact().pairs();
     let _sorter = Builder::new()
@@ -121,7 +122,7 @@ fn nonraw_grants_work_keyed_directly_generically_and_in_reverse() {
         let first = SeqRecord::new("first", sequence, quality);
         let second = SeqRecord::new("second", "T", "!");
         let pair = ReadPair::from_mates(first, second);
-        sorter.push(pair).expect("admit pair");
+        sorter.push(&pair).expect("admit pair");
     }
 
     let pairs: Vec<_> = sorter
@@ -191,7 +192,6 @@ type DecodedFasta =
 
 fn sort_checked_lengths<O>(
     order: O,
-    arena: &mut SeqRecordArena,
 ) -> Result<Vec<SeqRecord<NoQuality>>, Box<dyn std::error::Error>>
 where
     O: CompatibleWith<FastaCodec>
@@ -202,7 +202,6 @@ where
 {
     let codec = DryIceCodec::new().fasta();
     let mut sorter = Builder::new()
-        .arena(arena)
         .sort_by(order)
         .codec(codec)
         .measured_budget(1)
@@ -217,9 +216,8 @@ where
 }
 
 #[test]
-fn checked_arena_extension_needs_no_owned_comparison_or_key() {
-    let mut arena = SeqRecordArena::new();
-    let records = sort_checked_lengths(BorrowedLength, &mut arena).expect("sort checked records");
+fn default_checked_arena_extension_needs_no_owned_comparison_or_key() {
+    let records = sort_checked_lengths(BorrowedLength).expect("sort checked records");
     let sequences: Vec<_> = records.iter().map(SeqRecord::sequence).collect();
     assert_eq!(sequences, [b"x".as_slice(), b"mKw"]);
 }
@@ -331,8 +329,8 @@ mod facade {
         SeqRecordView,
         codec::{DecodedRecord, PairCodec},
         sort::{
-            CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, LENGTH_ORDER, NAME_ORDER,
-            ORPHAN_PAIR_NAME_ORDER, Reverse,
+            CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, KeyedArenaSorter,
+            LENGTH_ORDER, NAME_ORDER, ORPHAN_PAIR_NAME_ORDER, Reverse,
         },
     };
 
@@ -358,7 +356,8 @@ mod facade {
     where
         O: CompatibleWith<PairCodec<DryIceCodec<TwoBitExactCodec>>>
             + Compare<ReadPair<SeqRecord>>
-            + DeriveKey<ReadPair<SeqRecord>, StoredKey = Bytes8Key>,
+            + for<'view> Compare<ReadPair<SeqRecordView<'view>>>
+            + for<'view> DeriveKey<ReadPair<SeqRecordView<'view>>, StoredKey = Bytes8Key>,
     {
         let codec = DryIceCodec::new().two_bit_exact().pairs();
         let _sorter = Builder::new()
@@ -407,7 +406,7 @@ mod facade {
         for seq in ["A", "AAA", "AA"] {
             let first = SeqRecord::new("a", seq, "!".repeat(seq.len()));
             let second = SeqRecord::new("b", "T", "!");
-            sorter.push(ReadPair::from_mates(first, second)).unwrap();
+            sorter.push(&ReadPair::from_mates(first, second)).unwrap();
         }
         let pairs: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(
@@ -499,7 +498,7 @@ mod facade {
                 for (name, seq) in [("c", "TT"), ("a", "AA"), ("b", "CC")] {
                     let first = SeqRecord::new(name, seq, "!!");
                     let pair = ReadPair::from_optional_mates(Some(first), None).unwrap();
-                    sorter.push(pair).unwrap();
+                    sorter.push(&pair).unwrap();
                 }
                 let out: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
                 assert_eq!(
@@ -524,7 +523,6 @@ mod facade {
         );
     }
 
-    type GenericCodec<O> = spillover_bio::codec::KeyedDryIceCodec<<O as KeyedOrder>::StoredKey>;
     type GenericDecoded<O> = DecodedRecord<
         std::io::BufReader<std::fs::File>,
         dryice::RawAsciiCodec,
@@ -532,27 +530,16 @@ mod facade {
         dryice::RawNameCodec,
         <O as KeyedOrder>::StoredKey,
     >;
-    fn arbitrary_key_sorter<O>(
-        order: O,
-    ) -> spillover::sorter::Sorter<
-        SeqRecord,
-        O,
-        GenericCodec<O>,
-        (),
-        spillover::dedup::NoDedup,
-        spillover::chunk::Sequential,
-        spillover::sorter::Keyed,
-        spillover::sorter::ItemLimit,
-    >
+    fn arbitrary_key_sorter<O>(order: O) -> KeyedArenaSorter<O>
     where
         O: KeyedOrder
             + CompatibleWith<DryIceCodec>
-            + DeriveKey<SeqRecord>
-            + Compare<SeqRecord>
+            + for<'view> DeriveKey<SeqRecordView<'view>>
+            + for<'view> Compare<SeqRecordView<'view>>
             + Compare<GenericDecoded<O>>,
         O::StoredKey: dryice::RecordKey + Clone,
     {
-        Builder::new().sort_by(order).max_buffer_items(1).build()
+        Builder::new().sort_by(order).measured_budget(1).build()
     }
 
     struct ExactEncodedLength;
@@ -584,7 +571,7 @@ mod facade {
                 let mut sorter = $sorter;
                 for sequence in ["AAA", "A", "AA"] {
                     sorter
-                        .push(SeqRecord::new("r", sequence, "!".repeat(sequence.len())))
+                        .push(&SeqRecord::new("r", sequence, "!".repeat(sequence.len())))
                         .unwrap();
                 }
                 let out: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
@@ -692,7 +679,7 @@ mod facade {
             ($builder:expr) => {{
                 let mut sorter = $builder.max_buffer_items(1).build();
                 for name in ["b", "a", "a"] {
-                    sorter.push(SeqRecord::new(name, "A", "!")).unwrap();
+                    sorter.push(&SeqRecord::new(name, "A", "!")).unwrap();
                 }
                 let out: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
                 assert_eq!(
@@ -744,7 +731,7 @@ mod facade {
             ($sorter:expr) => {{
                 let mut sorter = $sorter;
                 for unit in units() {
-                    sorter.push(unit).unwrap();
+                    sorter.push(&unit).unwrap();
                 }
                 let records: Vec<_> = sorter.finish().unwrap().collect::<Result<_, _>>().unwrap();
                 records
@@ -833,12 +820,12 @@ impl<R: SeqRecordParts> EstimateKeyMemory<R> for SingleLength {
 }
 
 #[test]
-fn one_grant_for_owned_limits_order_directions_and_measured_arena() {
+fn one_grant_for_default_and_borrowed_arenas_and_order_directions() {
     let codec = DryIceCodec::new().checked_fastq();
     let long = SeqRecord::new("long", "AC", "II");
     let short = SeqRecord::new("short", "T", "!");
     let mut ordinary = Builder::new().sort_by(SingleLength).build();
-    ordinary.push(long.clone()).expect("ordinary input");
+    ordinary.push(&long).expect("ordinary input");
     let first: SeqRecord = ordinary
         .finish()
         .expect("merge")
@@ -852,8 +839,8 @@ fn one_grant_for_owned_limits_order_directions_and_measured_arena() {
     macro_rules! verify {
         ($builder:expr, $expected:expr) => {{
             let mut sorter = $builder.build();
-            sorter.push(long.clone()).expect("long");
-            sorter.push(short.clone()).expect("short");
+            sorter.push_checked(long.as_view()).expect("long");
+            sorter.push_checked(short.as_view()).expect("short");
             let mut records = sorter.finish().expect("finish sort");
             let result: SeqRecord<HasQuality> = records.next().expect("first").expect("decode");
             assert_eq!(result, $expected);
@@ -898,7 +885,7 @@ impl QualityCodec for Reversible {
 type Retained<T> = DryIceCodec<RawAsciiCodec, Reversible, RawNameCodec, T>;
 
 #[test]
-fn reversible_quality_order_survives_owned_and_arena_merges() {
+fn reversible_quality_order_survives_default_and_borrowed_arena_merges() {
     let checked: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
     let raw: Retained<Unchecked> = DryIceCodec::new().quality_codec();
     let mut arena = SeqRecordArena::new();
@@ -927,7 +914,7 @@ fn reversible_quality_order_survives_owned_and_arena_merges() {
         for score in [b'I', b'!', b'J', b'#'].into_iter().cycle().take(288) {
             let row = SeqRecord::new(b"row", b"A", [score]);
             packed.push(&row).expect("admit");
-            exact.push(row).expect("push");
+            exact.push(&row).expect("push");
             expected.push(score);
         }
         expected.sort_unstable();

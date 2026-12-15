@@ -248,8 +248,8 @@ impl<R: SeqRecordParts> Compare<R> for ByLength {
 
 struct ConfigurationNameOrder;
 
-impl Compare<SeqRecord> for ConfigurationNameOrder {
-    fn compare(&self, left: &SeqRecord, right: &SeqRecord) -> Ordering {
+impl Compare<SeqRecordView<'_>> for ConfigurationNameOrder {
+    fn compare(&self, left: &SeqRecordView<'_>, right: &SeqRecordView<'_>) -> Ordering {
         NAME_ORDER.compare(left, right)
     }
 }
@@ -294,9 +294,9 @@ fn same_order_infers_single_external_reads_and_intact_memory_pairs() {
         .sort_by_unkeyed(order)
         .max_buffer_items(1)
         .build();
-    external.push(read("c", "G")).expect("push c");
-    external.push(read("a", "T")).expect("push a");
-    external.push(read("b", "A")).expect("push b");
+    external.push(&read("c", "G")).expect("push c");
+    external.push(&read("a", "T")).expect("push a");
+    external.push(&read("b", "A")).expect("push b");
     let reads: Vec<_> = external
         .finish()
         .expect("finish external sort")

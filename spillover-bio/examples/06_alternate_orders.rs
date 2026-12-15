@@ -1,28 +1,20 @@
 //! Sort sequencing records using alternate orderings.
 
 use spillover_bio::{
-    Builder, DryIceCodec, SeqRecord,
+    Builder, SeqRecordView,
     sort::{ILLUMINA_ORDER, Reverse},
 };
 
-fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(name.as_bytes(), seq.as_bytes(), qual.as_bytes())
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let input = vec![
-        rec("charlie", "AC", "!!"),
-        rec("alice", "TTTT", "IIII"),
-        rec("bob", "G", "#"),
+    let input = [
+        SeqRecordView::new(b"charlie", b"AC", b"!!"),
+        SeqRecordView::new(b"alice", b"TTTT", b"IIII"),
+        SeqRecordView::new(b"bob", b"G", b"#"),
     ];
 
-    let mut by_name = Builder::new()
-        .sort_by_name()
-        .codec(DryIceCodec::new())
-        .max_buffer_items(2)
-        .build();
+    let mut by_name = Builder::new().sort_by_name().max_buffer_items(2).build();
     for rec in &input {
-        by_name.push(rec.clone())?;
+        by_name.push(rec)?;
     }
     let by_name = by_name.finish()?.collect::<Result<Vec<_>, _>>()?;
     println!("by name:");
@@ -30,13 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  {}", String::from_utf8_lossy(r.name()));
     }
 
-    let mut by_length = Builder::new()
-        .sort_by_length()
-        .codec(DryIceCodec::new())
-        .max_buffer_items(2)
-        .build();
+    let mut by_length = Builder::new().sort_by_length().max_buffer_items(2).build();
     for rec in &input {
-        by_length.push(rec.clone())?;
+        by_length.push(rec)?;
     }
     let by_length = by_length.finish()?.collect::<Result<Vec<_>, _>>()?;
     println!("by length:");
@@ -50,11 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut reverse_sequence = Builder::new()
         .sort_by(Reverse(ILLUMINA_ORDER))
-        .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();
     for rec in &input {
-        reverse_sequence.push(rec.clone())?;
+        reverse_sequence.push(rec)?;
     }
     let reverse_sequence = reverse_sequence.finish()?.collect::<Result<Vec<_>, _>>()?;
     println!("reverse sequence:");

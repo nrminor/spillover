@@ -179,7 +179,7 @@ fn sort_by_exact_sequence_selects_unkeyed_sequence_order() {
                 NoDedup,
                 Sequential,
             >,
-            builder::OwnedStorage,
+            (),
             CoreUnkeyed,
         >,
     >(&builder);
@@ -203,7 +203,7 @@ fn sort_by_exact_sequence_overrides_chunk_sorter_to_sequential() {
                 NoDedup,
                 Sequential,
             >,
-            builder::OwnedStorage,
+            (),
             CoreUnkeyed,
         >,
     >(&builder);
@@ -225,7 +225,7 @@ fn reverse_sequence_order_uses_sequential_by_default() {
                 NoDedup,
                 Sequential,
             >,
-            builder::OwnedStorage,
+            (),
             CoreKeyed,
         >,
     >(&builder);

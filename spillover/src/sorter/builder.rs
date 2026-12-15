@@ -626,6 +626,13 @@ impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ItemLimit, (), D, CS> {
 }
 
 impl<O, Cod, D, CS> Builder<HasOrder<O>, HasCodec<Cod>, ByteLimit, (), D, CS> {
+    /// Bound an initial storage reservation by the final configured budget.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn byte_budget(&self) -> usize {
+        self.flush.max_bytes()
+    }
+
     /// Build an owned sorter under a measured byte budget.
     #[must_use]
     pub fn build<T>(self) -> Sorter<T, O, Cod, (), D, CS, Unkeyed, ByteLimit>

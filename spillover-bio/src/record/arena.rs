@@ -1,8 +1,8 @@
-use std::{alloc::Layout, marker::PhantomData};
+use std::{alloc::Layout, borrow::BorrowMut, marker::PhantomData};
 
 use ref_cast::{RefCastCustom, ref_cast_custom};
 use spillover::sorter::{
-    Buffer, BufferError, BufferMemory, ChunkBuffer, EstimateBufferMemory, StageInput,
+    Buffer, BufferError, BufferMemory, ChunkBuffer, EstimateBufferMemory, StageInput, WindowBuffer,
 };
 
 use super::{QualityPart, ReadPair, SeqRecordView, Unchecked, checked, checked_payload_len};
@@ -28,10 +28,47 @@ pub struct Window<S = Unchecked, P = ()> {
     state: PhantomData<(S, P)>,
 }
 
+/// Select ownership independently of the codec's state and frame.
+pub trait Storage<T, P> {
+    type Holder: BorrowMut<Window<T, P>>;
+
+    fn window(self, budget: usize) -> WindowBuffer<Window<T, P>, Self::Holder>;
+}
+
+impl<'a, T: 'a, P: 'a> Storage<T, P> for &'a mut SeqRecordArena {
+    type Holder = &'a mut Window<T, P>;
+
+    fn window(self, _: usize) -> WindowBuffer<Window<T, P>, Self::Holder> {
+        let window = Window::borrow(self);
+        WindowBuffer::borrowed(window)
+    }
+}
+
+impl<T, P> Storage<T, P> for () {
+    type Holder = Window<T, P>;
+
+    fn window(self, budget: usize) -> WindowBuffer<Window<T, P>, Self::Holder> {
+        let window = Window::owned(budget);
+        WindowBuffer::owned(window)
+    }
+}
+
 impl<S, P> Window<S, P> {
-    pub(crate) fn owned() -> Self {
+    fn owned(budget: usize) -> Self {
+        // Start with a small window even for a large spill budget. Reserve
+        // up to one eighth for metadata; both vectors grow independently.
+        const BYTES_PER_SLOT: usize = 8 * size_of::<ArenaRecord>();
+        let initial = budget.min(8 * 1024);
+        let slots = initial / BYTES_PER_SLOT;
+        let metadata = slots.saturating_mul(size_of::<ArenaRecord>());
+        let payload = initial.saturating_sub(metadata);
+        let storage = SeqRecordArena {
+            bytes: Vec::with_capacity(payload),
+            records: Vec::with_capacity(slots),
+            units: 0,
+        };
         Self {
-            storage: SeqRecordArena::new(),
+            storage,
             state: PhantomData,
         }
     }
@@ -684,9 +721,29 @@ mod tests {
     }
 
     #[test]
+    fn initial_window_reservation_is_bounded_and_reusable() {
+        for budget in [0, 1, 512, 8192, usize::MAX] {
+            let mut window: Window = Window::owned(budget);
+            let metadata = window.storage.records.capacity() * size_of::<ArenaRecord>();
+            let payload = window.storage.capacity();
+            assert_eq!(payload + metadata, budget.min(8192));
+            if budget >= 512 {
+                let read = SeqRecordView::new(b"first", b"AC", b"!!");
+                let result: Result<(), BufferError> = window.insert(&read, |_, _| Ok(()));
+                result.expect("first record fits");
+                assert_eq!(window.storage.capacity(), payload);
+                assert_eq!(
+                    window.storage.records.capacity() * size_of::<ArenaRecord>(),
+                    metadata
+                );
+            }
+        }
+    }
+
+    #[test]
     fn optional_pair_admission_is_atomic_and_preserves_empty_mates() {
         type OptionalPair = ReadPair<(), Option<()>>;
-        let mut window: Window<Unchecked, OptionalPair> = Window::owned();
+        let mut window: Window<Unchecked, OptionalPair> = Window::owned(0);
         let first = SeqRecordView::new(b"r1", b"AC", b"!!");
         let empty = SeqRecordView::new(b"", b"", b"");
         let orphan = ReadPair::with_optional_mate(empty, None);

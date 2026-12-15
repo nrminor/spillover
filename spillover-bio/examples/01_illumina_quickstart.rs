@@ -1,34 +1,29 @@
 //! Sort sequencing records in Illumina order.
 
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
-
-fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(name.as_bytes(), seq.as_bytes(), qual.as_bytes())
-}
+use spillover_bio::{Builder, SeqRecordView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();
 
     for record in [
-        rec("r1", "TTTTTTTT", "IIIIIIII"),
-        rec("r2", "AAAAAAAA", "!!!!!!!!"),
-        rec("r3", "CCCCCCCC", "########"),
-        rec("r4", "AAAAAAAA", "IIIIIIII"),
+        SeqRecordView::new(b"r1", b"TTTTTTTT", b"IIIIIIII"),
+        SeqRecordView::new(b"r2", b"AAAAAAAA", b"!!!!!!!!"),
+        SeqRecordView::new(b"r3", b"CCCCCCCC", b"########"),
+        SeqRecordView::new(b"r4", b"AAAAAAAA", b"IIIIIIII"),
     ] {
-        sorter.push(record)?;
+        sorter.push(&record)?;
     }
 
-    let sorted_records: Vec<SeqRecord> = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;
-    for r in sorted_records {
+    for record in sorter.finish()? {
+        let record = record?;
         println!(
             "{}\t{}\t{}",
-            String::from_utf8_lossy(r.name()),
-            String::from_utf8_lossy(r.sequence()),
-            String::from_utf8_lossy(r.quality())
+            String::from_utf8_lossy(record.name()),
+            String::from_utf8_lossy(record.sequence()),
+            String::from_utf8_lossy(record.quality())
         );
     }
 

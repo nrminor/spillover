@@ -43,12 +43,12 @@ fn second_mate_quality_breaks_ties_across_intermediate_runs() -> TestResult {
         .build();
 
     for score in [b"I", b"!", b"#", b"I", b"!"] {
-        let first = SeqRecord::new("r1", "C", "!");
-        let second = SeqRecord::new("r2", "A", score);
-        let pair = ReadPair::from_mates(first.clone(), second.clone());
-        strict.push(pair)?;
+        let first = SeqRecordView::new(b"r1", b"C", b"!");
+        let second = SeqRecordView::new(b"r2", b"A", score);
+        let pair = ReadPair::from_mates(first, second);
+        strict.push(&pair)?;
         let unit = ReadPair::from_optional_mates(Some(first), Some(second)).ok_or("pair")?;
-        optional.push(unit)?;
+        optional.push(&unit)?;
     }
 
     let mut strict_scores = Vec::new();
@@ -176,7 +176,7 @@ fn built_in_orders_survive_multi_pass_merge() -> TestResult {
                 .merge_config(merge_config.clone())
                 .build();
             for pair in &input {
-                sorter.push(pair.clone())?;
+                sorter.push(pair)?;
             }
             let output = sorter.finish()?;
             let collected: Result<Vec<_>, _> = output.collect();
@@ -235,7 +235,7 @@ fn odd_physical_blocks_and_mixed_output_keep_whole_pairs() -> TestResult {
         .max_buffer_items(2)
         .build();
     for pair in &input {
-        sorter.push(pair.clone())?;
+        sorter.push(pair)?;
     }
     let mut output = sorter.finish()?;
     let first = output.next().expect("nonempty output")?;
@@ -260,8 +260,8 @@ fn measured_budget_supports_keyed_and_unkeyed_pairs() -> TestResult {
         .measured_budget(2048)
         .build();
     for pair in &input {
-        keyed.push(pair.clone())?;
-        unkeyed.push(pair.clone())?;
+        keyed.push(pair)?;
+        unkeyed.push(pair)?;
     }
     let keyed_output = keyed.finish()?;
     let keyed_collected: Result<Vec<_>, _> = keyed_output.collect();
@@ -283,39 +283,41 @@ fn pair_with_name_lengths(r1_length: usize, r2_length: usize) -> ReadPair<SeqRec
 }
 
 #[test]
-fn measured_pair_admission_counts_both_asymmetric_mate_heaps() {
+fn measured_pair_admission_counts_both_asymmetric_mate_payloads() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert!(manifest.is_file());
     let mut merge_config = MergeConfig::default();
     merge_config.temp_dir = Some(manifest);
     merge_config.write_buffer_bytes = 0;
 
-    // Names do not enlarge the Illumina key. Each pair fits alone, but two
-    // exceed 1 MiB only when BOTH mate payloads are counted. Omitting either
-    // mate leaves at most 800 KiB, comfortably below the spill threshold.
+    // Names do not enlarge the Illumina key. During the second push, the
+    // old and new payload allocations overlap. Together they hold about
+    // three pairs of payload bytes, crossing 1 MiB only if both mates count.
     macro_rules! check_admission {
         ($builder:expr) => {{
-            for (r1_length, r2_length) in [(200 * 1024, 400 * 1024), (400 * 1024, 200 * 1024)] {
+            for (r1_length, r2_length) in [(150 * 1024, 250 * 1024), (250 * 1024, 150 * 1024)] {
                 let mut sorter = $builder
                     .sort_with_sequential()
                     .merge_config(merge_config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                sorter.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit first pair");
-                let result = sorter.push(pair_with_name_lengths(r1_length, r2_length));
+                let pair = pair_with_name_lengths(r1_length, r2_length);
+                sorter.push(&pair).expect("admit first pair");
+                let result = sorter.push(&pair);
                 assert!(
                     matches!(result, Err(spillover::sorter::PushError::Run(MergeError::Io(_)))),
                     "two asymmetric pairs must trigger a spill: R1={r1_length}, R2={r2_length}, result={result:?}"
                 );
             }
-            for (r1_length, r2_length) in [(1, 1), (1, 400 * 1024), (400 * 1024, 1)] {
+            for (r1_length, r2_length) in [(1, 1), (1, 250 * 1024), (250 * 1024, 1)] {
                 let mut control = $builder
                     .sort_with_sequential()
                     .merge_config(merge_config.clone())
                     .measured_budget(1024 * 1024)
                     .build();
-                control.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit first control");
-                control.push(pair_with_name_lengths(r1_length, r2_length)).expect("admit second control");
+                let pair = pair_with_name_lengths(r1_length, r2_length);
+                control.push(&pair).expect("admit first control");
+                control.push(&pair).expect("admit second control");
             }
         }};
     }
@@ -340,7 +342,7 @@ fn measured_pairs_allow_one_oversized_item_and_spill_it() {
                 .merge_config(failing_config.clone())
                 .measured_budget(1024 * 1024)
                 .build();
-            let result = failing.push(input.clone());
+            let result = failing.push(&input);
             assert!(
                 matches!(
                     result,
@@ -356,7 +358,7 @@ fn measured_pairs_allow_one_oversized_item_and_spill_it() {
                 .merge_config(valid_config)
                 .measured_budget(1024 * 1024)
                 .build();
-            sorter.push(input.clone()).expect("admit oversized pair");
+            sorter.push(&input).expect("admit oversized pair");
             let output = sorter.finish().expect("finish sorter");
             let collected: Result<Vec<_>, _> = output.collect();
             let collected = collected.expect("collect sorted pairs");
@@ -384,7 +386,9 @@ impl CompatibleWith<DryIceCodec<dryice::TwoBitExactCodec>> for ExactEncodedLengt
 
 fn build_generic_pair_order<O>(order: O)
 where
-    O: CompatibleWith<PairCodec<DryIceCodec>> + Compare<ReadPair<SeqRecord>>,
+    O: CompatibleWith<PairCodec<DryIceCodec>>
+        + Compare<ReadPair<SeqRecord>>
+        + for<'view> Compare<ReadPair<SeqRecordView<'view>>>,
 {
     let _sorter = Builder::new()
         .codec(DryIceCodec::new().pairs())
@@ -435,15 +439,14 @@ fn standalone_build_infers_input_without_push_or_output_annotations() {
 }
 
 #[test]
-fn strict_arenas_accept_borrowed_pairs_without_losing_mate_roles() -> TestResult {
+fn strict_default_and_borrowed_arenas_preserve_mate_roles() -> TestResult {
     let mut arena = SeqRecordArena::new();
     let mut borrowed = Builder::new()
         .sort_by_illumina_pairs()
         .arena(&mut arena)
         .max_buffer_items(1)
         .build();
-    let mut owned = Builder::new()
-        .owned_arena()
+    let mut default = Builder::new()
         .sort_by_pair_name()
         .measured_budget(1)
         .build();
@@ -453,10 +456,10 @@ fn strict_arenas_accept_borrowed_pairs_without_losing_mate_roles() -> TestResult
         let second = SeqRecordView::new(b"mate", b"C", b"#");
         let pair = ReadPair::from_mates(first, second);
         borrowed.push(&pair)?;
-        owned.push(&pair)?;
+        default.push(&pair)?;
     }
     let sequences = borrowed.finish()?.collect::<Result<Vec<_>, _>>()?;
-    let mut names = owned.finish()?.collect::<Result<Vec<_>, _>>()?;
+    let mut names = default.finish()?.collect::<Result<Vec<_>, _>>()?;
     names.reverse();
     if sequences != names || sequences.len() != 2 {
         return Err("unexpected pair order".into());

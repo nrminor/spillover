@@ -1,10 +1,6 @@
 //! Configure codec compaction for sequencing records.
 
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
-
-fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(name.as_bytes(), seq.as_bytes(), qual.as_bytes())
-}
+use spillover_bio::{Builder, DryIceCodec, SeqRecord, SeqRecordView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compact_codec = DryIceCodec::new()
@@ -19,23 +15,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build();
 
     for record in [
-        rec(
-            "instrument:run:flowcell 3:N:0:ATCACG",
-            "TTTTTTTTTTTTTTTT",
-            "IIIIIIIIIIIIIIII",
+        SeqRecordView::new(
+            b"instrument:run:flowcell 3:N:0:ATCACG",
+            b"TTTTTTTTTTTTTTTT",
+            b"IIIIIIIIIIIIIIII",
         ),
-        rec(
-            "instrument:run:flowcell 1:N:0:ATCACG",
-            "AAAAAAAAAAAAAAAA",
-            "!!!!!!!!!!!!!!!!",
+        SeqRecordView::new(
+            b"instrument:run:flowcell 1:N:0:ATCACG",
+            b"AAAAAAAAAAAAAAAA",
+            b"!!!!!!!!!!!!!!!!",
         ),
-        rec(
-            "instrument:run:flowcell 2:N:0:ATCACG",
-            "CCCCCCCCCCCCCCCC",
-            "################",
+        SeqRecordView::new(
+            b"instrument:run:flowcell 2:N:0:ATCACG",
+            b"CCCCCCCCCCCCCCCC",
+            b"################",
         ),
     ] {
-        sorter.push(record)?;
+        sorter.push(&record)?;
     }
 
     let output: Vec<SeqRecord> = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;

@@ -1226,14 +1226,12 @@ fn keyed_from_inputs_preflushes_old_window_with_heap_and_scratch() {
     );
 }
 
-impl CompatibleWith<NumberCodec> for BorrowedNumberOrder<'_> {}
-
 #[test]
-fn bio_unkeyed_accepts_a_foreign_codec_and_borrowed_reversed_order() {
+fn core_unkeyed_accepts_a_foreign_codec_and_borrowed_reversed_order() {
     let descending = Cell::new(false);
     let order = BorrowedNumberOrder(&descending);
-    let mut sorter = Builder::new()
-        .sort_by_unkeyed(Reverse(order))
+    let mut sorter = spillover::sorter::Builder::new()
+        .order(Reverse(order))
         .codec(NumberCodec)
         .max_buffer_items(1)
         .build();
@@ -1301,14 +1299,12 @@ impl Compare<SeqRecordView<'_>> for ByBases {
 }
 
 #[test]
-fn unkeyed_arena_accepts_cursors_without_owned_output() {
-    let mut arena = SeqRecordArena::new();
+fn default_unkeyed_arena_accepts_cursors_without_owned_output() {
     macro_rules! check {
         ($limit:ident) => {{
             let mut sorter = Builder::new()
                 .codec(SequenceRun)
                 .sort_by_unkeyed(ByBases)
-                .arena(&mut arena)
                 .$limit(1)
                 .build();
             for bases in [b"TG", b"AC", b"GA"] {

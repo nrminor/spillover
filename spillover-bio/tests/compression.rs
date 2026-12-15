@@ -53,15 +53,15 @@ fn multipass(compression: Compression) -> TestResult {
     let mut expected = Vec::new();
     for (name, sequence) in inputs {
         let record = SeqRecord::new(name, sequence, b"!!");
-        expected.push(record.clone());
-        let pair = ReadPair::from_mates(record.clone(), record.clone());
-        let mate = (name != b"e").then(|| record.clone());
-        let unit =
-            ReadPair::from_optional_mates(Some(record.clone()), mate).ok_or("missing primary")?;
-        mixed.push(unit)?;
-        paired.push(pair)?;
-        keyed.push(record.clone())?;
-        ordinary.push(record)?;
+        let view = record.as_view();
+        let pair = ReadPair::from_mates(view, view);
+        let mate = (name != b"e").then_some(view);
+        let unit = ReadPair::from_optional_mates(Some(view), mate).ok_or("missing primary")?;
+        mixed.push(&unit)?;
+        paired.push(&pair)?;
+        keyed.push(&record)?;
+        ordinary.push(&record)?;
+        expected.push(record);
     }
 
     expected.sort_by(|left, right| left.sequence().cmp(right.sequence()));

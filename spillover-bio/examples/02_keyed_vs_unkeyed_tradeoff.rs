@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
+use spillover_bio::{Builder, SeqRecord};
 
 fn generate_records(
     count: usize,
@@ -49,11 +49,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let illumina_start = Instant::now();
     let mut illumina = Builder::new()
         .sort_by_illumina()
-        .codec(DryIceCodec::new())
         .max_buffer_items(256)
         .build();
     for rec in &records {
-        illumina.push(rec.clone())?;
+        illumina.push(rec)?;
     }
     let illumina_out: Vec<SeqRecord> = illumina.finish()?.collect::<Result<Vec<_>, _>>()?;
     let illumina_elapsed = illumina_start.elapsed();
@@ -66,11 +65,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exact_start = Instant::now();
     let mut exact = Builder::new()
         .sort_by_exact_sequence()
-        .codec(DryIceCodec::new())
         .max_buffer_items(256)
         .build();
     for rec in &records {
-        exact.push(rec.clone())?;
+        exact.push(rec)?;
     }
     let exact_out: Vec<SeqRecord> = exact.finish()?.collect::<Result<Vec<_>, _>>()?;
     let exact_elapsed = exact_start.elapsed();

@@ -390,7 +390,7 @@ fn raw_accelerated_sort_handles_fan_in_squared_plus_one_records_with_buffer_limi
             .build();
 
         for (index, record) in records.iter().enumerate() {
-            sorter.push(record.clone()).unwrap_or_else(|error| {
+            sorter.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated sort: admit input record {index}, fan-in {fan_in}, spill limit 1: {error:?}")
             });
         }
@@ -434,10 +434,10 @@ fn raw_pair_sort_attempts_spill_when_second_pair_reaches_buffer_limit() {
         SeqRecord::new(b"second", b"C", b"!"),
     );
 
-    sorter.push(pair.clone()).unwrap_or_else(|error| {
+    sorter.push(&pair).unwrap_or_else(|error| {
         panic!("raw accelerated pair sort: admit first pair before limit 2: {error:?}")
     });
-    let result = sorter.push(pair);
+    let result = sorter.push(&pair);
 
     assert!(
         matches!(
@@ -536,7 +536,7 @@ fn raw_name_sort_refines_sixteen_byte_prefixes_and_embedded_zero() {
         .build();
 
     for (index, record) in records.iter().enumerate() {
-        sorter.push(record.clone()).unwrap_or_else(|error| {
+        sorter.push(record).unwrap_or_else(|error| {
             panic!("raw name sort: admit boundary-name record {index}, spill limit 2: {error:?}")
         });
     }
@@ -577,7 +577,7 @@ fn split_name_inversions(limit: usize) -> Result<usize, String> {
     .enumerate()
     {
         let record = SeqRecord::new(name, b"A", b"!");
-        sorter.push(record).map_err(|error| {
+        sorter.push(&record).map_err(|error| {
             format!(
                 "split-name name sort: admit input record {index}, spill limit {limit}: {error:?}"
             )
@@ -612,7 +612,7 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
         .enumerate()
         {
             compact
-                .push(SeqRecord::new(name, sequence, quality))
+                .push(&SeqRecord::new(name, sequence, quality))
                 .unwrap_or_else(|error| panic!("TwoBitExact accelerated sort: admit input record {index}, spill limit {limit}: {error:?}"));
         }
         let compact = compact.finish().unwrap_or_else(|error| {
@@ -632,7 +632,7 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
             let sequence = sequence_with_suffix_beyond_prefix(suffix);
             let quality = vec![b'!'; sequence.len()];
             dedup
-                .push(SeqRecord::new([suffix], sequence, quality))
+                .push(&SeqRecord::new([suffix], sequence, quality))
                 .unwrap_or_else(|error| panic!("TwoBitExact accelerated sequence dedup: admit input record {index}, spill limit {limit}: {error:?}"));
         }
         let dedup = dedup.finish().unwrap_or_else(|error| {
@@ -657,7 +657,7 @@ fn report_codec_order_inversions_and_missed_sequence_duplicates_at_each_spill_li
                 .enumerate()
         {
             binned
-                .push(SeqRecord::new(name, b"AA", quality))
+                .push(&SeqRecord::new(name, b"AA", quality))
                 .unwrap_or_else(|error| panic!("binned-quality accelerated sort: admit input record {index}, spill limit {limit}: {error:?}"));
         }
         let binned = binned.finish().unwrap_or_else(|error| {
@@ -772,7 +772,7 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            sorter.push(record.clone()).unwrap_or_else(|error| {
+            sorter.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated owned/borrowed output: admit record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -866,10 +866,10 @@ proptest! {
 .build();
 
         for (index, pair) in pairs.iter().enumerate() {
-            accelerated.push(pair.clone()).unwrap_or_else(|error| {
+            accelerated.push(pair).unwrap_or_else(|error| {
                 panic!("raw accelerated pair sort: admit pair {index}, spill limit {limit}: {error:?}")
             });
-            exact.push(pair.clone()).unwrap_or_else(|error| {
+            exact.push(pair).unwrap_or_else(|error| {
                 panic!("raw exact pair sort: admit pair {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -947,10 +947,10 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            sequential.push(record.clone()).unwrap_or_else(|error| {
+            sequential.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated sequential sort: admit record {index}, spill limit {limit}: {error:?}")
             });
-            parallel.push(record.clone()).unwrap_or_else(|error| {
+            parallel.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated parallel sort: admit record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -996,13 +996,13 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            accelerated.push(record.clone()).unwrap_or_else(|error| {
+            accelerated.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated sort: admit input record {index}, spill limit {limit}: {error:?}")
             });
-            exact.push(record.clone()).unwrap_or_else(|error| {
+            exact.push(record).unwrap_or_else(|error| {
                 panic!("raw exact sequence sort: admit input record {index}, spill limit {limit}: {error:?}")
             });
-            dedup.push(record.clone()).unwrap_or_else(|error| {
+            dedup.push(record).unwrap_or_else(|error| {
                 panic!("raw accelerated sequence dedup: admit input record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -1059,10 +1059,10 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            all.push(record.clone()).unwrap_or_else(|error| {
+            all.push(record).unwrap_or_else(|error| {
                 panic!("binned-quality accelerated sort: admit input record {index}, spill limit {limit}: {error:?}")
             });
-            dedup.push(record.clone()).unwrap_or_else(|error| {
+            dedup.push(record).unwrap_or_else(|error| {
                 panic!("binned-quality accelerated sequence dedup: admit input record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -1120,10 +1120,10 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            all.push(record.clone()).unwrap_or_else(|error| {
+            all.push(record).unwrap_or_else(|error| {
                 panic!("TwoBitExact accelerated sort: admit input record {index}, spill limit {limit}: {error:?}")
             });
-            dedup.push(record.clone()).unwrap_or_else(|error| {
+            dedup.push(record).unwrap_or_else(|error| {
                 panic!("TwoBitExact accelerated sequence dedup: admit input record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -1182,10 +1182,10 @@ proptest! {
 .build();
 
         for (index, record) in records.iter().enumerate() {
-            all.push(record.clone()).unwrap_or_else(|error| {
+            all.push(record).unwrap_or_else(|error| {
                 panic!("split-name name sort: admit input record {index}, spill limit {limit}: {error:?}")
             });
-            dedup.push(record.clone()).unwrap_or_else(|error| {
+            dedup.push(record).unwrap_or_else(|error| {
                 panic!("split-name name dedup: admit input record {index}, spill limit {limit}: {error:?}")
             });
         }
@@ -1260,7 +1260,7 @@ proptest! {
 .build();
 
         for rec in &records {
-            sorter.push(rec.clone()).expect("push");
+            sorter.push(rec).expect("push");
         }
 
         let results: Vec<SeqRecord> = sorter
@@ -1294,7 +1294,7 @@ proptest! {
 .build();
 
         for rec in &records {
-            sorter.push(rec.clone()).expect("push");
+            sorter.push(rec).expect("push");
         }
 
         let mut results: Vec<SeqRecord> = sorter
@@ -1347,7 +1347,7 @@ proptest! {
 .build();
 
         for rec in &records {
-            sorter.push(rec.clone()).expect("push");
+            sorter.push(rec).expect("push");
         }
 
         let results: Vec<SeqRecord> = sorter

@@ -18,7 +18,7 @@ use dryice::SeqRecordLike;
 use get_size2::GetSize;
 use spillover::sorter::BufferError;
 
-pub(crate) use arena::Window;
+pub(crate) use arena::{Storage, Window};
 
 mod arena;
 #[cfg(test)]

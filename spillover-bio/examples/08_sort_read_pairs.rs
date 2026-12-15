@@ -6,7 +6,7 @@ use std::{cmp::Ordering, error::Error};
 
 use spillover::compare::Compare;
 use spillover_bio::{
-    Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordParts,
+    Builder, DryIceCodec, InMemoryBuilder, ReadPair, SeqRecord, SeqRecordParts, SeqRecordView,
     codec::OrphanPairCodec,
     sort::{CompatibleWith, ILLUMINA_ORPHAN_PAIR_ORDER},
 };
@@ -25,18 +25,22 @@ impl CompatibleWith<OrphanPairCodec<DryIceCodec>> for LeadingName {}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let inputs = [
-        (("read-b/1", "TT", "!!"), ("read-b/2", "AC", "##")),
-        (("read-a/1", "AA", "!!"), ("read-a/2", "GT", "##")),
+        (
+            SeqRecordView::new(b"read-b/1", b"TT", b"!!"),
+            SeqRecordView::new(b"read-b/2", b"AC", b"##"),
+        ),
+        (
+            SeqRecordView::new(b"read-a/1", b"AA", b"!!"),
+            SeqRecordView::new(b"read-a/2", b"GT", b"##"),
+        ),
     ];
     let mut sorter = Builder::new()
         .sort_by_illumina_pairs()
         .max_buffer_items(1)
         .build();
-    for ((name1, sequence1, quality1), (name2, sequence2, quality2)) in inputs {
-        let r1 = SeqRecord::new(name1, sequence1, quality1);
-        let r2 = SeqRecord::new(name2, sequence2, quality2);
+    for (r1, r2) in inputs {
         let pair = ReadPair::from_mates(r1, r2);
-        sorter.push(pair)?;
+        sorter.push(&pair)?;
     }
     let output = sorter.finish()?;
     for result in output {
@@ -53,10 +57,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // normalized into the leading slot. No reads means no unit to push.
     let associated = [
         (
-            Some(SeqRecord::new("b/1", "C", "!")),
-            Some(SeqRecord::new("b/2", "T", "#")),
+            Some(SeqRecordView::new(b"b/1", b"C", b"!")),
+            Some(SeqRecordView::new(b"b/2", b"T", b"#")),
         ),
-        (None, Some(SeqRecord::new("a/2", "A", "!"))),
+        (None, Some(SeqRecordView::new(b"a/2", b"A", b"!"))),
         (None, None),
     ];
     let order = ILLUMINA_ORPHAN_PAIR_ORDER;
@@ -74,18 +78,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build();
     for (r1, r2) in associated {
         if let Some(unit) = ReadPair::from_optional_mates(r1, r2) {
-            mixed.push(unit.clone())?;
-            custom.push(unit.clone())?;
-            custom_disk.push(unit)?;
+            mixed.push(&unit)?;
+            custom_disk.push(&unit)?;
+            custom.push(unit)?;
         }
     }
     for result in mixed.finish()? {
         let unit = result?;
         println!("leading: {}", String::from_utf8_lossy(unit.r1().name()));
     }
-    let memory: Result<Vec<_>, _> = custom.finish().collect();
-    let disk: Result<Vec<_>, _> = custom_disk.finish()?.collect();
-    if memory? != disk? {
+    let memory = custom.finish().collect::<Result<Vec<_>, _>>()?;
+    let disk = custom_disk.finish()?.collect::<Result<Vec<_>, _>>()?;
+    let memory_mates = memory.into_iter().map(ReadPair::into_mates);
+    let disk_mates = disk.iter().map(|pair| {
+        let r1 = pair.r1().as_view();
+        let r2 = pair.r2().as_ref().map(SeqRecord::as_view);
+        (r1, r2)
+    });
+    if !memory_mates.eq(disk_mates) {
         return Err("custom order outputs differ".into());
     }
     Ok(())

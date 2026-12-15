@@ -2,9 +2,7 @@
 
 use std::io::{self, Write};
 
-use spillover_bio::{
-    Builder, DryIceCodec, QualityPart, SeqRecordArena, SeqRecordSink, SeqRecordView,
-};
+use spillover_bio::{Builder, QualityPart, SeqRecordArena, SeqRecordSink, SeqRecordView};
 
 struct ParserRecord<'a> {
     name: &'a [u8],
@@ -40,7 +38,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .codec(DryIceCodec::new())
         .arena(&mut arena)
         .measured_budget(64 * 1024)
         .build();
@@ -75,11 +72,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("finish did not release the active arena contents".into());
     }
 
+    // Start the next batch with the same arena while the first output is live.
+    let mut next_batch = Builder::new().sort_by_illumina().arena(&mut arena).build();
+    let record = SeqRecordView::new(b"r4", b"GGGGGGGG", b"HHHHHHHH");
+    next_batch.push(&record)?;
+
     let stdout = io::stdout();
     let mut sink = TabSeparated {
         writer: stdout.lock(),
     };
     sorted_records
+        .items()
+        .try_for_each(|record| sink.write_record(record))?;
+
+    next_batch
+        .finish()?
         .items()
         .try_for_each(|record| sink.write_record(record))?;
 

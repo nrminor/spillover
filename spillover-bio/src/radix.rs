@@ -241,14 +241,14 @@ mod tests {
         }
         PARTITIONS.set(0);
         for row in &rows {
-            default.push(row.clone()).expect("generic");
+            default.push(row).expect("generic");
         }
         let output = default.finish().expect("default merge");
         assert_eq!(PARTITIONS.get(), 0);
         let expected = output.collect::<Result<Vec<_>, _>>().expect("results");
 
         for row in &rows {
-            named.push(row.clone()).expect("named");
+            named.push(row).expect("named");
         }
         let _runs = named.finish().expect("named merge");
         assert_eq!(PARTITIONS.replace(0), 3);
@@ -291,7 +291,7 @@ mod tests {
                 let builder = Builder::new().$method();
                 let mut sorter = builder.max_buffer_items(96).build();
                 for row in &rows {
-                    sorter.push(row.clone()).expect("stage row");
+                    sorter.push(row).expect("stage row");
                 }
                 let output = sorter.finish().expect("merge");
                 assert_eq!(PARTITIONS.replace(0), 2 * $partitions);

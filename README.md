@@ -24,29 +24,20 @@ That said, `spillover-bio` is still extensible: users can configure dryice encod
 Here is a small `spillover-bio` quickstart:
 
 ```rust
-use spillover_bio::{Builder, DryIceCodec, SeqRecord};
-
-fn rec(name: &str, seq: &str, qual: &str) -> SeqRecord {
-    SeqRecord::new(
-        name.as_bytes(),
-        seq.as_bytes(),
-        qual.as_bytes(),
-    )
-}
+use spillover_bio::{Builder, SeqRecord, SeqRecordView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sorter = Builder::new()
         .sort_by_illumina()
-        .codec(DryIceCodec::new())
         .max_buffer_items(2)
         .build();
 
     for record in [
-        rec("r1", "TTTTTTTT", "IIIIIIII"),
-        rec("r2", "AAAAAAAA", "!!!!!!!!"),
-        rec("r3", "CCCCCCCC", "########"),
+        SeqRecordView::new(b"r1", b"TTTTTTTT", b"IIIIIIII"),
+        SeqRecordView::new(b"r2", b"AAAAAAAA", b"!!!!!!!!"),
+        SeqRecordView::new(b"r3", b"CCCCCCCC", b"########"),
     ] {
-        sorter.push(record)?;
+        sorter.push(&record)?;
     }
 
     let sorted: Vec<SeqRecord> = sorter.finish()?.collect::<Result<Vec<_>, _>>()?;

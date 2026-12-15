@@ -1,44 +1,43 @@
 use super::*;
 
 #[test]
-fn owned_unkeyed_budget_includes_spill_writer() {
+fn default_unkeyed_arena_budget_includes_spill_writer() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert!(manifest.is_file());
-    let writer_bytes = 1009_usize;
-    let record_size = std::mem::size_of::<SeqRecord>();
-    assert!(record_size > 0);
-    let two_records = record_size.checked_mul(2).expect("record sizes should fit");
-    assert!(two_records < writer_bytes + 1);
-    let budget = writer_bytes
-        .checked_add(512)
-        .and_then(|bytes| bytes.checked_add(record_size))
-        .and_then(|bytes| bytes.checked_add(1))
-        .expect("budget should fit");
-    let mut merge_config = MergeConfig::default();
-    merge_config.temp_dir = Some(manifest);
-    merge_config.write_buffer_bytes = writer_bytes;
-    let order = ILLUMINA_ORDER.unkeyed();
-    let mut sorter = Builder::new()
-        .codec(DryIceCodec::new())
-        .sort_by_unkeyed(order)
-        .chunk_sort(Sequential)
-        .merge_config(merge_config)
-        .measured_budget(budget)
-        .build();
 
     let sequence = [b'A'; 127];
     let quality = [b'!'; 127];
-    let first = SeqRecord::new(b"r1", sequence.as_slice(), quality.as_slice());
-    let second = SeqRecord::new(b"r2", sequence.as_slice(), quality.as_slice());
-    sorter.push(first).expect("first push should succeed");
-    let result = sorter.push(second);
-    assert!(
-        matches!(
-            result,
-            Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
-        ),
-        "second push should attempt a spill, got {result:?}"
-    );
+    let first = SeqRecordView::new(b"r1", &sequence, &quality);
+    let second = SeqRecordView::new(b"r2", &sequence, &quality);
+    // The arena can stage both reads within this budget. With the writer
+    // buffer included, one read fits, but two must trigger a spill.
+    let budget = 1500;
+    for writer_bytes in [0, 1009] {
+        let mut merge_config = MergeConfig::default();
+        merge_config.temp_dir = Some(manifest.clone());
+        merge_config.write_buffer_bytes = writer_bytes;
+        let mut sorter = Builder::new()
+            .codec(DryIceCodec::new())
+            .sort_by_unkeyed(ILLUMINA_ORDER.unkeyed())
+            .chunk_sort(Sequential)
+            .merge_config(merge_config)
+            .measured_budget(budget)
+            .build();
+
+        sorter.push(&first).expect("first push should succeed");
+        let result = sorter.push(&second);
+        if writer_bytes == 0 {
+            result.expect("both reads should fit without the writer buffer");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(spillover::sorter::PushError::Run(MergeError::Io(_)))
+                ),
+                "second push should attempt a spill, got {result:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -49,7 +48,6 @@ fn last_limit_call_controls_spill_mode_and_value() {
     merge_config.temp_dir = Some(manifest);
     merge_config.write_buffer_bytes = 0;
 
-    let mut arena = SeqRecordArena::new();
     let mut sorter = Builder::new()
         .sort_by_illumina()
         .codec(DryIceCodec::new())
@@ -57,7 +55,6 @@ fn last_limit_call_controls_spill_mode_and_value() {
         .max_buffer_items(1)
         .measured_budget(1)
         .max_buffer_items(2)
-        .arena(&mut arena)
         .build();
     let record = SeqRecordView::new(b"r", b"A", b"!");
     sorter.push(&record).expect("final count limit admits one");
@@ -78,7 +75,6 @@ fn last_limit_call_controls_spill_mode_and_value() {
         .measured_budget(usize::MAX)
         .max_buffer_items(100)
         .measured_budget(1)
-        .arena(&mut arena)
         .build();
     let result = sorter.push(&record);
     assert!(
@@ -104,7 +100,7 @@ fn explicit_keyed_codec_sorts_with_default_budget() {
     ];
 
     for rec in records {
-        sorter.push(rec).expect("push should succeed");
+        sorter.push(&rec).expect("push should succeed");
     }
 
     let results: Vec<SeqRecord> = sorter
@@ -127,10 +123,10 @@ fn minimal_builder_with_explicit_codec_and_default_budget() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"CCCCCCCC", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"CCCCCCCC", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -153,13 +149,13 @@ fn minimal_builder_with_dedup_convenience() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"AAAAAAAA", b"IIIIIIII"))
+        .push(&make_record(b"r1", b"AAAAAAAA", b"IIIIIIII"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r3", b"CCCCCCCC", b"!!!!!!!!"))
+        .push(&make_record(b"r3", b"CCCCCCCC", b"!!!!!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
@@ -183,10 +179,10 @@ fn sort_with_sequential_override() {
         .build();
 
     sorter
-        .push(make_record(b"r1", b"TTTTTTTT", b"!!!!!!!!"))
+        .push(&make_record(b"r1", b"TTTTTTTT", b"!!!!!!!!"))
         .expect("push");
     sorter
-        .push(make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
+        .push(&make_record(b"r2", b"AAAAAAAA", b"!!!!!!!!"))
         .expect("push");
 
     let results: Vec<SeqRecord> = sorter
