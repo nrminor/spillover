@@ -45,6 +45,8 @@ macro_rules! checked_fasta {
             let mut merge = MergeConfig::default();
             merge.max_fan_in = FanIn::new(2).expect("invalid fan-in");
             let codec = DryIceCodec::new().fasta().with_block_records(1);
+            #[cfg(feature = "zstd")]
+            let codec = codec.compressed();
             let mut sorter = Builder::new()
                 .$order(LENGTH_ORDER)
                 .codec(codec)
@@ -327,6 +329,8 @@ macro_rules! checked_fastq {
             let mut merge = MergeConfig::default();
             merge.max_fan_in = FanIn::new(2).expect("fan-in");
             let codec = DryIceCodec::new().checked_fastq().with_block_records(1);
+            #[cfg(feature = "zstd")]
+            let codec = codec.compressed();
             let mut sorter = Builder::new()
                 .arena(&mut arena)
                 .$order(LENGTH_ORDER)
@@ -567,6 +571,12 @@ macro_rules! check_mode {
         let mut merge = MergeConfig::default();
         merge.max_fan_in = FanIn::new(2).expect("fan-in");
         let codec = DryIceCodec::new().$codec().with_block_records(1);
+        #[cfg(feature = "zstd")]
+        let codec = codec.compressed();
+        #[cfg(all(not(feature = "zstd"), feature = "lz4"))]
+        let codec = codec.compression(spillover_bio::codec::Compression::Lz4);
+        #[cfg(all(not(feature = "zstd"), not(feature = "lz4"), feature = "snappy"))]
+        let codec = codec.compression(spillover_bio::codec::Compression::Snappy);
         let builder = Builder::new()
             .$dedup()
             .codec(codec)
@@ -987,6 +997,49 @@ fn memory_fasta_admission_validates_once_then_reuses_the_arena_for_fastq() {
         })
         .expect("visit remaining");
     assert_eq!(scores, b"#I");
+}
+
+#[test]
+fn checked_memory_views_can_feed_spill_runs_before_reusing_the_source_arena() {
+    let mut source = SeqRecordArena::new();
+    let mut batch = InMemoryBuilder::new()
+        .arena(&mut source)
+        .fasta()
+        .sort_by_name()
+        .build();
+    for (header, bases) in [(b"a", b"mK*"), (b"b", b"AcT"), (b"c", b"XYZ")] {
+        let row = SeqRecordView::from_sequence(header, bases);
+        batch.push(&row).expect("admit");
+    }
+
+    let codec = DryIceCodec::new().fasta();
+    #[cfg(feature = "zstd")]
+    let codec = codec.compressed();
+    let mut destination = SeqRecordArena::new();
+    let mut sorter = Builder::new()
+        .codec(codec)
+        .sort_by_exact_sequence()
+        .arena(&mut destination)
+        .max_buffer_items(2)
+        .build();
+    for row in batch.finish() {
+        let view = row.expect("memory output");
+        sorter.push_checked(view).expect("copy checked view");
+    }
+
+    // Replace the source bytes while the last spill window is still live.
+    let mut next = InMemoryBuilder::new()
+        .arena(&mut source)
+        .sort_by_name()
+        .build();
+    next.push(&SeqRecord::new("replacement", "A", "!"))
+        .expect("reuse");
+    let mut output = sorter.finish().expect("merge");
+    for sequence in [b"AcT", b"XYZ", b"mK*"] {
+        let row: SeqRecord<NoQuality> = output.next().expect("record").expect("decode");
+        assert_eq!(row.sequence(), sequence);
+    }
+    assert!(output.next().is_none());
 }
 
 #[test]

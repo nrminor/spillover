@@ -188,6 +188,18 @@ threshold, external `finish()` serializes residual input. `with_block_bytes`
 sets a soft block target; `with_max_block_bytes` limits individual block
 payloads on read and write, not the process's total memory.
 
+## Optional run compression
+
+Runs are uncompressed unless explicitly configured. Enable `compression`
+(an alias for `zstd`) and call `DryIceCodec::new().compressed()` to select
+Zstandard. For other backends enable `lz4` or `snappy` independently and
+pass `codec::Compression::Lz4` or `codec::Compression::Snappy` to
+`.compression(...)`. A missing backend produces an error rather than
+silently switching algorithms. Compression does not change the record
+format, sort order or field encoding choices.
+
+## Examples
+
 See [`examples/07_arena_backed_ingest.rs`](./examples/07_arena_backed_ingest.rs)
 for a small arena-backed example.
 See [`examples/08_sort_read_pairs.rs`](./examples/08_sort_read_pairs.rs) for a runnable
