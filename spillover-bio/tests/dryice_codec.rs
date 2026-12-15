@@ -1,4 +1,4 @@
-//! Compatibility at Bio's `DryIce` conversion, writer, and output boundaries.
+//! `DryIce` run encoding, readback, and error handling.
 
 use std::{
     cell::Cell,
@@ -7,25 +7,19 @@ use std::{
 
 use dryice::{
     DryIceError, DryIceWriter, OmittedQualityCodec, OmittedSequenceCodec, QualityCodec,
-    RawAsciiCodec, RawNameCodec, RawQualityCodec, WithQuality,
+    RawAsciiCodec, RawQualityCodec, WithQuality,
 };
 use spillover::{
-    FanIn, MergeConfig,
     codec::{
         Codec, CodecCursor, CodecWriter, EncodeKeyedRun, EncodeRun, KeyedCodecCursor,
         KeyedCodecWriter, TakeOwned,
     },
     key::Keyed,
 };
-use spillover_bio::{
-    Builder, DryIceCodec, HasQuality, QualityPart, SeqRecord, SeqRecordArena, SeqRecordParts,
-    SeqRecordSink, Unchecked,
-    radix::RadixThenRefine,
-    sort::{ILLUMINA_ORDER, LONG_READ_ORDER, Reverse},
-};
+use spillover_bio::{DryIceCodec, QualityPart, SeqRecord, SeqRecordParts, sort::ILLUMINA_ORDER};
 
 #[test]
-fn run_writers_preserve_mismatched_length_rejection() {
+fn run_writers_reject_mismatched_lengths() {
     for (sequence, quality) in [
         (b"AC".as_slice(), b"!".as_slice()),
         (b"A".as_slice(), b"!!".as_slice()),
@@ -112,33 +106,6 @@ fn malformed_native_run_cannot_expose_a_row_that_bio_cannot_rewrite() {
     assert_eq!(cursor.take_owned().expect("materialize"), None);
 }
 
-#[test]
-fn native_output_sink_preserves_mismatched_length_rejection() {
-    let record = SeqRecord::new(b"read", b"AC", b"!");
-    let mut writer = DryIceWriter::builder()
-        .inner(Vec::new())
-        .build()
-        .expect("valid writer configuration");
-    let result = SeqRecordSink::write_record(&mut writer, &record);
-    assert!(matches!(
-        result,
-        Err(DryIceError::MismatchedSequenceAndQualityLengths {
-            sequence_len: 2,
-            quality_len: 1,
-        })
-    ));
-    let empty = SeqRecord::new(b"", b"", b"");
-    SeqRecordSink::write_record(&mut writer, &empty).expect("matching empty fields remain valid");
-    let bytes = writer.finish().expect("finish after rejection");
-    let codec = DryIceCodec::new();
-    let mut cursor = codec
-        .cursor(bytes.as_slice())
-        .expect("open recovered output");
-    assert!(cursor.advance().expect("accepted empty record"));
-    assert_eq!(cursor.take_owned().expect("materialize"), Some(empty));
-    assert!(!cursor.advance().expect("EOF after empty record"));
-}
-
 struct RejectingQuality;
 
 impl QualityCodec for RejectingQuality {
@@ -180,7 +147,7 @@ fn codec_rejection_rolls_back_partially_encoded_record() {
     ));
     writer
         .write(&last)
-        .expect("writer remains usable after codec rejection");
+        .expect("write a valid record after codec rejection");
     <_ as CodecWriter<SeqRecord>>::finish(writer).expect("finish recovered block");
 
     let mut cursor = codec
@@ -204,14 +171,14 @@ fn encode_records(codec: DryIceCodec, records: &[SeqRecord]) -> Result<Vec<u8>, 
 }
 
 #[test]
-fn zero_block_target_still_writes_one_record_blocks() {
+fn zero_block_target_writes_one_record_blocks() {
     let records = [
         SeqRecord::new(b"", b"", b""),
         SeqRecord::new(b"read", b"aCgT", b"!#5I"),
     ];
     let zero = DryIceCodec::new().with_block_records(0);
     let one = DryIceCodec::new().with_block_records(1);
-    let bytes = encode_records(zero, &records).expect("zero target remains supported");
+    let bytes = encode_records(zero, &records).expect("encode with a zero block target");
     let expected = encode_records(one, &records).expect("one-record blocks");
     assert_eq!(bytes, expected);
     let mut cursor = zero.cursor(bytes.as_slice()).expect("open the run");
@@ -220,11 +187,11 @@ fn zero_block_target_still_writes_one_record_blocks() {
         assert_eq!(cursor.take_owned().expect("materialize"), Some(record));
     }
     assert!(!cursor.advance().expect("EOF"));
-    encode_records(zero, &[]).expect("zero target also permits an empty run");
+    encode_records(zero, &[]).expect("encode an empty run with a zero block target");
 }
 
 #[test]
-fn keyed_zero_block_target_still_writes_one_record_blocks() {
+fn keyed_zero_block_target_writes_one_record_blocks() {
     let record = SeqRecord::new(b"read", b"AC", b"!!");
     let entry = Keyed::derive(&record, &ILLUMINA_ORDER);
     let mut outputs = Vec::new();
@@ -393,105 +360,4 @@ fn io_failure_cannot_be_finished_as_success() {
         <_ as CodecWriter<SeqRecord>>::finish(writer),
         Err(DryIceError::OperationFailed)
     ));
-}
-
-struct Reversible;
-
-impl QualityCodec for Reversible {
-    type Retention = WithQuality;
-    const TYPE_TAG: [u8; 16] = *b"test:xor:qual:01";
-    const LOSSY: bool = false;
-
-    fn encode_into(value: &[u8], output: &mut Vec<u8>) -> Result<(), DryIceError> {
-        output.extend(value.iter().map(|byte| byte ^ 0x7f));
-        Ok(())
-    }
-
-    fn decode_into(value: &[u8], _: usize, output: &mut Vec<u8>) -> Result<(), DryIceError> {
-        output.extend(value.iter().map(|byte| byte ^ 0x7f));
-        Ok(())
-    }
-}
-
-type Retained<T> = DryIceCodec<RawAsciiCodec, Reversible, RawNameCodec, T>;
-
-#[test]
-fn reversible_quality_order_survives_owned_and_arena_merges() {
-    let checked: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
-    let raw: Retained<Unchecked> = DryIceCodec::new().quality_codec();
-    let mut arena = SeqRecordArena::new();
-    let mut config = MergeConfig::default();
-    config.max_fan_in = FanIn::new(2).expect("fan in");
-    let order = ILLUMINA_ORDER.then_by_quality();
-    let descending = Reverse(order.unkeyed());
-
-    for limit in [1, 96, 512] {
-        let mut packed = Builder::new()
-            .codec(checked)
-            .sort_by(order)
-            .chunk_sort(RadixThenRefine)
-            .merge_config(config.clone())
-            .max_buffer_items(limit)
-            .arena(&mut arena)
-            .build();
-        let mut exact = Builder::new()
-            .codec(raw)
-            .sort_by_unkeyed(descending)
-            .merge_config(config.clone())
-            .max_buffer_items(limit)
-            .build();
-
-        let mut expected = Vec::new();
-        for score in [b'I', b'!', b'J', b'#'].into_iter().cycle().take(288) {
-            let row = SeqRecord::new(b"row", b"A", [score]);
-            packed.push(&row).expect("admit");
-            exact.push(row).expect("push");
-            expected.push(score);
-        }
-        expected.sort_unstable();
-
-        let mut scores = Vec::new();
-        packed
-            .finish()
-            .expect("merge")
-            .items()
-            .try_for_each(|row| {
-                scores.extend_from_slice(row.quality());
-                Ok::<(), std::convert::Infallible>(())
-            })
-            .expect("visit");
-        assert_eq!(scores, expected);
-
-        expected.reverse();
-        let decoded = exact
-            .finish()
-            .expect("merge")
-            .collect::<Result<Vec<_>, _>>()
-            .expect("read");
-        let reverse: Vec<_> = decoded
-            .iter()
-            .flat_map(QualityPart::quality)
-            .copied()
-            .collect();
-        assert_eq!(reverse, expected);
-    }
-}
-
-#[test]
-fn reversible_quality_is_width_independent() {
-    let codec: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
-    let mut arena = SeqRecordArena::new();
-    let order = LONG_READ_ORDER.then_by_quality();
-    let _packed = Builder::new()
-        .sort_by(order)
-        .chunk_sort(RadixThenRefine)
-        .codec(codec)
-        .measured_budget(1 << 20)
-        .build();
-    let _exact = Builder::new()
-        .sort_by_unkeyed(order.unkeyed())
-        .arena(&mut arena)
-        .codec(codec)
-        .measured_budget(1 << 20)
-        .build();
 }

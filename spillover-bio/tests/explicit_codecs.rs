@@ -7,20 +7,23 @@ use std::{
 };
 
 use dryice::{
-    Bytes8Key, NameCodec, OmittedQualityCodec, QualityCodec, RawAsciiCodec, RawNameCodec,
-    RawQualityCodec, SequenceCodec, TwoBitExactCodec,
+    Bytes8Key, DryIceError, NameCodec, OmittedQualityCodec, QualityCodec, RawAsciiCodec,
+    RawNameCodec, RawQualityCodec, SequenceCodec, TwoBitExactCodec, WithQuality,
 };
 use spillover::{
+    FanIn, MergeConfig,
     compare::Compare,
     key::{DeriveKey, EstimateKeyMemory, KeyMemory, KeyedOrder},
 };
 use spillover_bio::{
-    Builder, DryIceCodec, HasQuality, NoQuality, ReadPair, SeqRecord, SeqRecordArena,
-    SeqRecordParts, SeqRecordView,
+    Builder, DryIceCodec, HasQuality, NoQuality, QualityPart, ReadPair, SeqRecord, SeqRecordArena,
+    SeqRecordParts, SeqRecordView, Unchecked,
     codec::{DecodedRecord, FastaCodec, FastqCodec, PairCodec},
+    radix::RadixThenRefine,
     sort::{
         CompatibleWith, ILLUMINA_ORDER, ILLUMINA_ORPHAN_PAIR_ORDER, ILLUMINA_PAIR_ORDER,
-        LENGTH_ORDER, NAME_ORDER, ORPHAN_PAIR_NAME_ORDER, PAIR_NAME_ORDER, Reverse,
+        LENGTH_ORDER, LONG_READ_ORDER, NAME_ORDER, ORPHAN_PAIR_NAME_ORDER, PAIR_NAME_ORDER,
+        Reverse,
     },
 };
 
@@ -872,4 +875,105 @@ fn one_grant_for_owned_limits_order_directions_and_measured_arena() {
     let mut arena = SeqRecordArena::new();
     let row = sort_checked_reads(Reverse(SingleLength), &mut arena).expect("checked window");
     assert_eq!(row.name(), b"long");
+}
+
+struct Reversible;
+
+impl QualityCodec for Reversible {
+    type Retention = WithQuality;
+    const TYPE_TAG: [u8; 16] = *b"test:xor:qual:01";
+    const LOSSY: bool = false;
+
+    fn encode_into(value: &[u8], output: &mut Vec<u8>) -> Result<(), DryIceError> {
+        output.extend(value.iter().map(|byte| byte ^ 0x7f));
+        Ok(())
+    }
+
+    fn decode_into(value: &[u8], _: usize, output: &mut Vec<u8>) -> Result<(), DryIceError> {
+        output.extend(value.iter().map(|byte| byte ^ 0x7f));
+        Ok(())
+    }
+}
+
+type Retained<T> = DryIceCodec<RawAsciiCodec, Reversible, RawNameCodec, T>;
+
+#[test]
+fn reversible_quality_order_survives_owned_and_arena_merges() {
+    let checked: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
+    let raw: Retained<Unchecked> = DryIceCodec::new().quality_codec();
+    let mut arena = SeqRecordArena::new();
+    let mut config = MergeConfig::default();
+    config.max_fan_in = FanIn::new(2).expect("fan in");
+    let order = ILLUMINA_ORDER.then_by_quality();
+    let descending = Reverse(order.unkeyed());
+
+    for limit in [1, 96, 512] {
+        let mut packed = Builder::new()
+            .codec(checked)
+            .sort_by(order)
+            .chunk_sort(RadixThenRefine)
+            .merge_config(config.clone())
+            .max_buffer_items(limit)
+            .arena(&mut arena)
+            .build();
+        let mut exact = Builder::new()
+            .codec(raw)
+            .sort_by_unkeyed(descending)
+            .merge_config(config.clone())
+            .max_buffer_items(limit)
+            .build();
+
+        let mut expected = Vec::new();
+        for score in [b'I', b'!', b'J', b'#'].into_iter().cycle().take(288) {
+            let row = SeqRecord::new(b"row", b"A", [score]);
+            packed.push(&row).expect("admit");
+            exact.push(row).expect("push");
+            expected.push(score);
+        }
+        expected.sort_unstable();
+
+        let mut scores = Vec::new();
+        packed
+            .finish()
+            .expect("merge")
+            .items()
+            .try_for_each(|row| {
+                scores.extend_from_slice(row.quality());
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .expect("visit");
+        assert_eq!(scores, expected);
+
+        expected.reverse();
+        let decoded = exact
+            .finish()
+            .expect("merge")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read");
+        let reverse: Vec<_> = decoded
+            .iter()
+            .flat_map(QualityPart::quality)
+            .copied()
+            .collect();
+        assert_eq!(reverse, expected);
+    }
+}
+
+#[test]
+fn reversible_quality_is_width_independent() {
+    let codec: Retained<HasQuality> = DryIceCodec::new().checked_fastq().quality_codec();
+    let mut arena = SeqRecordArena::new();
+    let order = LONG_READ_ORDER.then_by_quality();
+    let _packed = Builder::new()
+        .sort_by(order)
+        .chunk_sort(RadixThenRefine)
+        .codec(codec)
+        .measured_budget(1 << 20)
+        .build();
+    let _exact = Builder::new()
+        .sort_by_unkeyed(order.unkeyed())
+        .arena(&mut arena)
+        .codec(codec)
+        .measured_budget(1 << 20)
+        .build();
 }

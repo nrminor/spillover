@@ -1,3 +1,5 @@
+use dryice::{DryIceError, DryIceWriter};
+
 use super::*;
 
 #[test]
@@ -546,4 +548,31 @@ fn sorted_record_stream_writes_to_dryice_writer() {
     }
 
     assert_eq!(sequences, [b"AAAAAAAA", b"CCCCCCCC", b"TTTTTTTT"]);
+}
+
+#[test]
+fn native_output_sink_rejects_mismatched_lengths() {
+    let record = SeqRecord::new(b"read", b"AC", b"!");
+    let mut writer = DryIceWriter::builder()
+        .inner(Vec::new())
+        .build()
+        .expect("valid writer configuration");
+    let result = SeqRecordSink::write_record(&mut writer, &record);
+    assert!(matches!(
+        result,
+        Err(DryIceError::MismatchedSequenceAndQualityLengths {
+            sequence_len: 2,
+            quality_len: 1,
+        })
+    ));
+    let empty = SeqRecord::new(b"", b"", b"");
+    SeqRecordSink::write_record(&mut writer, &empty).expect("accept matching empty fields");
+    let bytes = writer.finish().expect("finish after rejection");
+    let codec = DryIceCodec::new();
+    let mut cursor = codec
+        .cursor(bytes.as_slice())
+        .expect("open recovered output");
+    assert!(cursor.advance().expect("accepted empty record"));
+    assert_eq!(cursor.take_owned().expect("materialize"), Some(empty));
+    assert!(!cursor.advance().expect("EOF after empty record"));
 }

@@ -198,8 +198,6 @@ impl SortedRun {
     }
 }
 
-// ── RunMerger ────────────────────────────────────────────
-
 /// Orchestrates the creation and merging of sorted runs on disk.
 pub struct RunMerger<C: Codec, Cmp> {
     codec: C,

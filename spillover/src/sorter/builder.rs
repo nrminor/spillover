@@ -19,8 +19,6 @@ use super::{
     Sorter, SorterConfig, UnkeyedAccumulator,
 };
 
-// ── Type-state markers for the builder ───────────────────────
-
 /// Marker: no sort key provided yet.
 pub struct NeedsSortKey;
 /// Marker: sort key has been provided.

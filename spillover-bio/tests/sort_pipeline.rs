@@ -41,6 +41,8 @@ use thiserror::Error;
 
 #[path = "sort_pipeline/arena.rs"]
 mod arena;
+#[path = "sort_pipeline/builder.rs"]
+mod builder;
 #[path = "sort_pipeline/core_protocol.rs"]
 mod core_protocol;
 #[path = "sort_pipeline/output.rs"]

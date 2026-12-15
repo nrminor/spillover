@@ -2,7 +2,6 @@
 # All file tracking is intentional. No glob patterns allowed.
 *
 
-# === Allowed: Project configuration ===
 !/.gitignore
 !/Cargo.toml
 !/Cargo.lock
@@ -15,16 +14,13 @@
 !/LICENSE
 !/README.md
 
-# === Allowed: Mise tasks ===
 !/.mise
 !/.mise/tasks
 !/.mise/tasks/clone-refs
 
-# === Allowed: Agent configuration ===
 !/.agents
 !/.agents/PROMPT.md
 
-# === Allowed: spillover (core crate) ===
 !/spillover
 !/spillover/Cargo.toml
 !/spillover/README.md
@@ -65,7 +61,6 @@
 !/spillover/examples/05_keyed_codec_merge.rs
 !/spillover/examples/06_spill_controls.rs
 
-# === Allowed: spillover-bio ===
 !/spillover-bio
 !/spillover-bio/Cargo.toml
 !/spillover-bio/README.md
@@ -76,12 +71,19 @@
 !/spillover-bio/src/error.rs
 !/spillover-bio/src/record.rs
 !/spillover-bio/src/key.rs
-!/spillover-bio/src/codec.rs
 !/spillover-bio/src/codec
+!/spillover-bio/src/codec/mod.rs
+!/spillover-bio/src/codec/reader.rs
+!/spillover-bio/src/codec/retention.rs
+!/spillover-bio/src/codec/writer.rs
+!/spillover-bio/src/codec/tests.rs
 !/spillover-bio/src/codec/pair.rs
 !/spillover-bio/src/codec/orphan.rs
-!/spillover-bio/src/sort.rs
 !/spillover-bio/src/sort
+!/spillover-bio/src/sort/mod.rs
+!/spillover-bio/src/sort/dedup.rs
+!/spillover-bio/src/sort/sink.rs
+!/spillover-bio/src/sort/tests.rs
 !/spillover-bio/src/sort/builder.rs
 !/spillover-bio/src/sort/pair.rs
 !/spillover-bio/src/sort/in_memory.rs
@@ -89,12 +91,13 @@
 !/spillover-bio/tests
 !/spillover-bio/tests/admission.rs
 !/spillover-bio/tests/compression.rs
-!/spillover-bio/tests/dryice_migration.rs
+!/spillover-bio/tests/dryice_codec.rs
 !/spillover-bio/tests/sort_ordering.rs
 !/spillover-bio/tests/sort_pipeline.rs
 !/spillover-bio/tests/sort_pipeline
 !/spillover-bio/tests/sort_pipeline/core_protocol.rs
 !/spillover-bio/tests/sort_pipeline/arena.rs
+!/spillover-bio/tests/sort_pipeline/builder.rs
 !/spillover-bio/tests/sort_pipeline/output.rs
 !/spillover-bio/tests/sort_pipeline/sorting.rs
 !/spillover-bio/tests/sort_pipeline/proptests.rs
@@ -118,7 +121,6 @@
 !/spillover-bio/examples/08_sort_read_pairs.rs
 !/spillover-bio/examples/09_in_memory_sorting.rs
 
-# === Allowed: GitHub workflows ===
 !/.github
 !/.github/workflows
 !/.github/workflows/ci.yml

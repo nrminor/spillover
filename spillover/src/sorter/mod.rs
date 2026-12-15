@@ -1203,8 +1203,6 @@ where
     }
 }
 
-// ── Ordinary record path: push + flush + finish ───────────
-
 impl<T, SK, Cod, Cmp, D, CS> Sorter<T, SK, Cod, Cmp, D, CS, Unkeyed>
 where
     T: 'static,
@@ -1247,8 +1245,6 @@ where
         Ok(Sorted::new(Deduplicated::new(merged, dedup)))
     }
 }
-
-// ── Keyed path: push + flush + finish ────────────────────
 
 impl<T, SK, Cod, Cmp, D, CS> Sorter<T, SK, Cod, Cmp, D, CS, Keyed>
 where
