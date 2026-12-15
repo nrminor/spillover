@@ -30,6 +30,7 @@ use std::{
     marker::PhantomData,
 };
 
+pub use dryice::Compression;
 use dryice::{
     BlockSizePolicy, DryIceError, DryIceReader, DryIceWriter, NameCodec, OmittedQualityCodec,
     QualityCodec, RawAsciiCodec, RawNameCodec, RawQualityCodec, RecordKey, SequenceCodec,
@@ -61,6 +62,7 @@ type KeyedCodecMarker<S, Q, N, K, T> = PhantomData<fn() -> (S, Q, N, K, T)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Settings {
     block_size: BlockSizePolicy,
+    compression: Compression,
     max_block_bytes: usize,
 }
 
@@ -68,6 +70,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             block_size: BlockSizePolicy::TargetRecords(4096),
+            compression: Compression::None,
             max_block_bytes: 1 << 30,
         }
     }
@@ -158,6 +161,22 @@ impl<S, Q: QualityCodec<Retention = WithQuality>, N> DryIceCodec<S, Q, N> {
 }
 
 impl<S, Q, N, T> DryIceCodec<S, Q, N, T> {
+    /// Select run compression. Without the corresponding Cargo feature,
+    /// writing fails with [`DryIceError::UnsupportedCompression`].
+    #[must_use]
+    pub const fn compression(mut self, compression: Compression) -> Self {
+        self.settings.compression = compression;
+        self
+    }
+
+    /// Compress runs with Zstandard (feature `compression` or `zstd`).
+    /// Enabling the feature alone leaves runs uncompressed.
+    #[cfg(feature = "zstd")]
+    #[must_use]
+    pub const fn compressed(self) -> Self {
+        self.compression(Compression::Zstd)
+    }
+
     /// Set the soft logical block-byte target, replacing the record target.
     #[must_use]
     pub const fn with_block_bytes(mut self, bytes: usize) -> Self {
@@ -701,7 +720,9 @@ where
             .sequence_codec::<S>()
             .quality_codec::<Q>()
             .name_codec::<N>();
-        let builder = builder.max_block_bytes(self.settings.max_block_bytes);
+        let builder = builder
+            .compression(self.settings.compression)
+            .max_block_bytes(self.settings.max_block_bytes);
         let configured = match self.settings.block_size {
             BlockSizePolicy::TargetRecords(records) => builder.target_block_records(records),
             BlockSizePolicy::TargetBytes(bytes) => builder.target_block_bytes(bytes),
@@ -771,7 +792,9 @@ where
             .quality_codec::<Q>()
             .name_codec::<N>()
             .record_key::<K>();
-        let builder = builder.max_block_bytes(self.settings.max_block_bytes);
+        let builder = builder
+            .compression(self.settings.compression)
+            .max_block_bytes(self.settings.max_block_bytes);
         let configured = match self.settings.block_size {
             BlockSizePolicy::TargetRecords(records) => builder.target_block_records(records),
             BlockSizePolicy::TargetBytes(bytes) => builder.target_block_bytes(bytes),
@@ -1426,9 +1449,36 @@ mod tests {
         }
         assert_eq!(count, records.len());
     }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn runtime_settings_reach_both_native_writers() {
+        let raw = DryIceCodec::new();
+        assert_eq!(raw.settings.compression, Compression::None);
+        let codec = raw
+            .compressed()
+            .with_block_bytes(128)
+            .with_max_block_bytes(4096);
+        let writer = <_ as EncodeRun<SeqRecord>>::writer(&codec, Vec::new());
+        let options = writer.0.as_ref().expect("valid config").options();
+        assert_eq!(options.compression, Compression::Zstd);
+        assert_eq!(options.layout.block_size, BlockSizePolicy::TargetBytes(128));
+        assert_eq!(options.max_block_bytes, 4096);
+        let mut compressed_header = Vec::new();
+        let keyed = codec.with_illumina_key();
+        let writer = <_ as EncodeKeyedRun<SeqRecord>>::keyed_writer(&keyed, &mut compressed_header);
+        writer.finish().expect("compressed keyed header");
+        let mut raw_header = Vec::new();
+        let keyed = raw.with_illumina_key();
+        let writer = <_ as EncodeKeyedRun<SeqRecord>>::keyed_writer(&keyed, &mut raw_header);
+        writer.finish().expect("raw keyed header");
+        assert_ne!(compressed_header, raw_header);
+    }
+
     #[test]
     fn settings_survive_field_and_key_transitions() {
         let codec = DryIceCodec::new()
+            .compression(Compression::Lz4)
             .with_block_bytes(1024)
             .with_max_block_bytes(8192);
         let expected = codec.settings;
@@ -1438,6 +1488,7 @@ mod tests {
         assert_eq!(keyed.settings, expected);
         assert_eq!(
             DryIceCodec::new()
+                .compression(Compression::Lz4)
                 .with_block_bytes(1024)
                 .with_max_block_bytes(8192)
                 .fasta()

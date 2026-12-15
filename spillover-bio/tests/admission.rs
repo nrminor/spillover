@@ -44,6 +44,8 @@ macro_rules! checked_fasta {
             let mut merge = MergeConfig::default();
             merge.max_fan_in = FanIn::new(2).expect("invalid fan-in");
             let codec = DryIceCodec::new().fasta().with_block_records(1);
+            #[cfg(feature = "zstd")]
+            let codec = codec.compressed();
             let mut sorter = Builder::new()
                 .$order(LENGTH_ORDER)
                 .codec(codec)
@@ -326,6 +328,8 @@ macro_rules! checked_fastq {
             let mut merge = MergeConfig::default();
             merge.max_fan_in = FanIn::new(2).expect("fan-in");
             let codec = DryIceCodec::new().checked_fastq().with_block_records(1);
+            #[cfg(feature = "zstd")]
+            let codec = codec.compressed();
             let mut sorter = Builder::new()
                 .arena(&mut arena)
                 .$order(LENGTH_ORDER)
@@ -566,6 +570,12 @@ macro_rules! check_mode {
         let mut merge = MergeConfig::default();
         merge.max_fan_in = FanIn::new(2).expect("fan-in");
         let codec = DryIceCodec::new().$codec().with_block_records(1);
+        #[cfg(feature = "zstd")]
+        let codec = codec.compressed();
+        #[cfg(all(not(feature = "zstd"), feature = "lz4"))]
+        let codec = codec.compression(spillover_bio::codec::Compression::Lz4);
+        #[cfg(all(not(feature = "zstd"), not(feature = "lz4"), feature = "snappy"))]
+        let codec = codec.compression(spillover_bio::codec::Compression::Snappy);
         let builder = Builder::new()
             .$dedup()
             .codec(codec)

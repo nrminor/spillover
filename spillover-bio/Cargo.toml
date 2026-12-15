@@ -8,6 +8,10 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+compression = ["zstd"]
+zstd = ["dryice-bio/zstd"]
+lz4 = ["dryice-bio/lz4"]
+snappy = ["dryice-bio/snappy"]
 rayon = ["spillover/rayon"]
 
 [dependencies]
