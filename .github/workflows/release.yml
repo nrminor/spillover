@@ -5,29 +5,50 @@ on:
     tags:
       - 'spillover-v[0-9]+.[0-9]+.[0-9]+'
       - 'spillover-bio-v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to retry (e.g. spillover-bio-v2.0.0)
+        required: true
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
 jobs:
   changelog:
-    name: Draft GitHub release for ${{ github.ref_name }}
+    name: Draft GitHub release for ${{ inputs.tag || github.ref_name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      MBX_TARGET_VIEWS: "0"
     steps:
-      - name: Checkout code
+      - name: Validate the release tag
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^spillover(-bio)?-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a spillover or spillover-bio release tag." >&2
+            exit 1
+          fi
+
+      - name: Check out the tagged source
         uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install release tools
         uses: jdx/mise-action@v4
         with:
           version: 2026.10.22
-          install_args: rust git-cliff jq
+          install_args: rust mr-boxington git-cliff jq
 
       - name: Check the crate version and generate release notes
-        run: mise run --skip-tools changelog "$GITHUB_REF_NAME" > CHANGES.md
+        run: mise run --skip-tools changelog "$RELEASE_TAG" > CHANGES.md
 
       - name: Create a draft without replacing edited notes
         env:
@@ -35,9 +56,9 @@ jobs:
         run: |
           # The releases list includes unpublished drafts for a writer.
           tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
-          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$tags"; then
-            echo "Leaving existing release for $GITHUB_REF_NAME unchanged."
+          if grep -Fxq -- "$RELEASE_TAG" <<< "$tags"; then
+            echo "Leaving existing release for $RELEASE_TAG unchanged."
             exit 0
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-            --title "$GITHUB_REF_NAME" --notes-file CHANGES.md
+          gh release create "$RELEASE_TAG" --verify-tag --draft \
+            --title "$RELEASE_TAG" --notes-file CHANGES.md
