@@ -87,6 +87,23 @@ const fn make_tag(n: usize) -> [u8; 16] {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PackedSequenceKey<const N: usize>(pub [u8; N]);
 
+const BASE_BITS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut remaining: &mut [u8] = &mut table;
+    let mut base = 0_u8;
+    while let Some((bits, rest)) = remaining.split_first_mut() {
+        *bits = match base {
+            b'C' | b'c' => 1,
+            b'G' | b'g' => 2,
+            b'T' | b't' => 3,
+            _ => 0,
+        };
+        base = base.wrapping_add(1);
+        remaining = rest;
+    }
+    table
+};
+
 impl<const N: usize> PackedSequenceKey<N> {
     const VALID_WIDTH: () = assert!(N <= 9999, "packed sequence key width exceeds 9999");
 
@@ -108,16 +125,19 @@ impl<const N: usize> PackedSequenceKey<N> {
     pub fn from_sequence(sequence: &[u8]) -> Self {
         let () = Self::VALID_WIDTH;
         let mut key = [0u8; N];
+        let bits = |base: u8| {
+            BASE_BITS
+                .get(usize::from(base))
+                .copied()
+                .unwrap_or_default()
+        };
         for (byte, bases) in key.iter_mut().zip(sequence.chunks(4)) {
-            for (&base, shift) in bases.iter().zip([6, 4, 2, 0]) {
-                let bits = match base {
-                    b'C' | b'c' => 0b01,
-                    b'G' | b'g' => 0b10,
-                    b'T' | b't' => 0b11,
-                    // A and all ambiguous bases map to 0b00
-                    _ => 0b00,
-                };
-                *byte |= bits << shift;
+            if let &[a, b, c, d] = bases {
+                *byte = (bits(a) << 6) | (bits(b) << 4) | (bits(c) << 2) | bits(d);
+            } else {
+                for (&base, shift) in bases.iter().zip([6, 4, 2]) {
+                    *byte |= bits(base) << shift;
+                }
             }
         }
 
@@ -167,6 +187,43 @@ pub type LongReadPrefixKey = PackedSequenceKey<128>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_scalar<const N: usize>(sequence: &[u8], actual: PackedSequenceKey<N>) {
+        let mut expected = [0_u8; N];
+        for (byte, bases) in expected.iter_mut().zip(sequence.chunks(4)) {
+            for (&base, shift) in bases.iter().zip([6, 4, 2, 0]) {
+                let bits = match base {
+                    b'C' | b'c' => 1,
+                    b'G' | b'g' => 2,
+                    b'T' | b't' => 3,
+                    _ => 0,
+                };
+                *byte |= bits << shift;
+            }
+        }
+        assert_eq!(actual.0, expected);
+    }
+
+    #[test]
+    fn packing_matches_scalar_for_every_byte_and_tail() {
+        for value in 0..=u8::MAX {
+            for offset in 0..4 {
+                let mut sequence = vec![b'T'; offset];
+                sequence.push(value);
+                for _ in 0..=9 {
+                    let packed: PackedSequenceKey<2> = PackedSequenceKey::from_sequence(&sequence);
+                    check_scalar(&sequence, packed);
+                    sequence.push(b'G');
+                }
+            }
+        }
+        check_scalar(b"", IlluminaKey::from_sequence(b""));
+        let zero: PackedSequenceKey<0> = PackedSequenceKey::from_sequence(b"T");
+        check_scalar(b"T", zero);
+        let long = vec![b'C'; 39_997];
+        let maximum: PackedSequenceKey<9999> = PackedSequenceKey::from_sequence(&long);
+        check_scalar(&long, maximum);
+    }
 
     #[test]
     fn supported_width_boundaries() {

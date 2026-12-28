@@ -19,7 +19,11 @@
 //! names the default reader. This also works for pair codecs without naming
 //! their framing adapters.
 //!
-//! Codec extensions use `DryIce` 0.5 types. Custom quality codecs declare
+//! Bio 3 uses `dryice-bio` 0.6. Align direct dependencies when naming codec,
+//! key, record or error types: types from 0.5 and 0.6 are distinct even when
+//! the file format is compatible. For compression, use [`Compression`].
+//!
+//! Custom quality codecs declare
 //! `type Retention = dryice::WithQuality` when retaining qualities. Decoded records
 //! always expose [`SeqRecordParts`](crate::record::SeqRecordParts); only
 //! retaining codecs expose [`QualityPart`](crate::record::QualityPart).

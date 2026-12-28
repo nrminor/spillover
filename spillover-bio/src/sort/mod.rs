@@ -20,7 +20,7 @@ use spillover::{
 use crate::{
     key::PackedSequenceKey,
     radix::RadixThenRefine,
-    record::{QualityPart, SeqRecordParts},
+    record::{QualityPart, ReadPair, SeqRecordParts},
 };
 
 mod builder;
@@ -309,6 +309,125 @@ impl<R: SeqRecordParts + ?Sized> spillover::key::EstimateKeyMemory<R> for Length
         spillover::key::KeyMemory::NONE
     }
 }
+
+/// Store a prefix of the packed sequence key without changing the complete order.
+///
+/// Choose the prefix before adding refinements or reversing the order. Equal
+/// prefixes fall back to the original order, including its full packed key.
+/// Zero bytes is valid: every stored key ties.
+///
+/// ```
+/// use spillover_bio::sort::{ILLUMINA_ORDER, SequenceOrder, StoredPrefix};
+/// let compact: StoredPrefix<SequenceOrder<38>, 8> = ILLUMINA_ORDER.stored_prefix();
+/// let order = compact.then_by_quality().then_by_name();
+/// ```
+///
+/// A stored prefix cannot extend beyond the original key.
+///
+/// ```compile_fail,E0080
+/// use spillover_bio::sort::{ILLUMINA_ORDER, SequenceOrder, StoredPrefix};
+/// const TOO_WIDE: StoredPrefix<SequenceOrder<38>, 39> = ILLUMINA_ORDER.stored_prefix();
+/// ```
+///
+/// Prefixes apply only to Bio record shapes. Independent implementations for
+/// other inputs need not agree across key widths.
+///
+/// ```compile_fail,E0277
+/// use std::cmp::Ordering;
+/// use spillover::{compare::Compare, key::DeriveKey};
+/// use spillover_bio::{key::PackedSequenceKey, sort::{ILLUMINA_ORDER, SequenceOrder, StoredPrefix}};
+///
+/// struct Local(u8);
+/// impl Compare<Local> for SequenceOrder<38> {
+///     fn compare(&self, a: &Local, b: &Local) -> Ordering { a.0.cmp(&b.0) }
+/// }
+/// impl DeriveKey<Local> for SequenceOrder<8> {
+///     fn derive_key(&self, item: &Local) -> PackedSequenceKey<8> {
+///         PackedSequenceKey([!item.0; 8])
+///     }
+/// }
+/// fn require_order<O: Compare<Local> + DeriveKey<Local>>(_: O) {}
+/// let compact: StoredPrefix<SequenceOrder<38>, 8> = ILLUMINA_ORDER.stored_prefix();
+/// require_order(compact);
+/// ```
+///
+/// A prefix does not make a quality-aware order compatible with FASTA.
+///
+/// ```compile_fail
+/// use spillover_bio::{Builder, DryIceCodec, sort::{ILLUMINA_ORDER, SequenceOrder, StoredPrefix}};
+/// let compact: StoredPrefix<SequenceOrder<38>, 8> = ILLUMINA_ORDER.stored_prefix();
+/// let fasta = DryIceCodec::new().fasta();
+/// let _ = Builder::new().sort_by(compact.then_by_quality()).codec(fasta).build();
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct StoredPrefix<O, const BYTES: usize>(O);
+
+impl<O, const P: usize> StoredPrefix<O, P> {
+    /// Refine equal complete sequences by quality.
+    #[must_use]
+    pub const fn then_by_quality(self) -> ThenQuality<Self> {
+        ThenQuality(self)
+    }
+}
+
+impl<O, const P: usize> KeyedOrder for StoredPrefix<O, P> {
+    type StoredKey = PackedSequenceKey<P>;
+
+    fn compare_keys(&self, left: &Self::StoredKey, right: &Self::StoredKey) -> Ordering {
+        left.cmp(right)
+    }
+}
+
+impl<O: CompatibleWith<C>, C, const P: usize> CompatibleWith<C> for StoredPrefix<O, P> {}
+
+// Constrain both widths to the same built-in record shape. Downstream orders
+// for unrelated inputs need not derive compatible keys at different widths.
+macro_rules! packed_prefix {
+    ($order:ident, $item:ty, $($bounds:tt)+) => {
+        impl<const N: usize> $order<N> {
+            /// Use fewer bytes for stored keys without changing the complete order.
+            #[must_use]
+            pub const fn stored_prefix<const P: usize>(self) -> StoredPrefix<Self, P> {
+                const {
+                    assert!(PackedSequenceKey::<P>::BASES <= PackedSequenceKey::<N>::BASES);
+                }
+                StoredPrefix(self)
+            }
+        }
+
+        impl<const N: usize, const P: usize, R: $($bounds)+> Compare<$item>
+            for StoredPrefix<$order<N>, P>
+        {
+            fn compare(&self, left: &$item, right: &$item) -> Ordering {
+                self.0.compare(left, right)
+            }
+        }
+
+        impl<const N: usize, const P: usize, R: $($bounds)+> EstimateKeyMemory<$item>
+            for StoredPrefix<$order<N>, P>
+        {
+            fn estimate_key_memory(&self, _: &$item) -> KeyMemory {
+                // The packed prefix is entirely inline.
+                KeyMemory::NONE
+            }
+        }
+
+        impl<const N: usize, const P: usize, R: $($bounds)+> DeriveKey<$item>
+            for StoredPrefix<$order<N>, P>
+        {
+            fn derive_key(&self, item: &$item) -> Self::StoredKey {
+                let prefix: $order<P> = $order;
+                prefix.derive_key(item)
+            }
+        }
+    };
+}
+
+packed_prefix!(SequenceOrder, R, SeqRecordParts + ?Sized);
+packed_prefix!(PairSequenceOrder, ReadPair<R>, SeqRecordParts);
+packed_prefix!(OrphanPairSequenceOrder, ReadPair<R, Option<R>>, SeqRecordParts);
+
+impl<const N: usize, const P: usize> AscendingPacked<P> for StoredPrefix<SequenceOrder<N>, P> {}
 
 // Radix partitioning requires an ascending packed prefix of the same width.
 trait AscendingPacked<const N: usize> {}

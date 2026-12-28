@@ -223,9 +223,9 @@ dependencies = [
 
 [[package]]
 name = "dryice-bio"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d1dc8f94debd34051ba662aa9990cffdddc8daca6b388a1b4c83c174a8ca61"
+checksum = "38f0592fb8d7092c694bf7cab7768705b32aa51540b697ff4bad9641a8c4b282"
 dependencies = [
  "bitnuc",
  "log",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "spillover-bio"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "bitnuc",
  "dryice-bio",
