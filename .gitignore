@@ -97,6 +97,7 @@
 !/spillover-bio/tests/compression.rs
 !/spillover-bio/tests/dryice_codec.rs
 !/spillover-bio/tests/sort_ordering.rs
+!/spillover-bio/tests/stored_prefix.rs
 !/spillover-bio/tests/sort_pipeline
 !/spillover-bio/tests/sort_pipeline/main.rs
 !/spillover-bio/tests/sort_pipeline/core_protocol.rs

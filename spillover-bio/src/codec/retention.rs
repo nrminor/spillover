@@ -1,4 +1,4 @@
-use dryice::{DryIceError, QualityPresence, WithQuality, WithoutQuality};
+use dryice::{DryIceError, WithQuality, WithoutQuality};
 
 use crate::record::{
     HasQuality, NoQuality, QualityPart, SeqRecord, SeqRecordView, Unchecked, check_lengths,
@@ -7,7 +7,7 @@ use crate::record::{
 
 /// Tie the record to its transport requirements.
 pub(super) trait RunState: Default {
-    type Retention: QualityPresence;
+    type Retention;
 
     fn check_read(
         &self,
